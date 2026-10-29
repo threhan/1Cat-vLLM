@@ -394,9 +394,12 @@ class Glm4MoeModelToolParser(ToolParser):
                     escaped = self._json_escape_string_content(partial_content)
                     # Open quote but no close — more content may arrive
                     parts.append(f'{key_json}: "{escaped}')
-                else:
-                    # Non-string partial: include raw content, no wrapping
-                    parts.append(f"{key_json}: {partial_content}")
+                # Other values must wait for </arg_value>. Deserialization
+                # can change an already-emitted prefix: an unknown Windows
+                # path acquires quotes, 1e3 becomes 1000.0, and structured
+                # values gain JSON spacing. Streaming their raw XML content
+                # cannot be repaired later by appending a suffix. Declared
+                # strings above still stream incrementally.
 
         if not parts:
             return "{}" if is_complete else ""
