@@ -259,9 +259,11 @@ def test_three_to_two_transition_is_reconsidered(monkeypatch, local_model, finis
         scheduler.finish_requests(c.request_id, RequestStatus.FINISHED_ABORTED)
     else:
         queue.eos_next.add(c.request_id)
-        assert len(queue.step().num_scheduled_tokens) == 3
-        assert not queue.step().num_scheduled_tokens
+        assert list(queue.step().num_scheduled_tokens) == [a.request_id, b.request_id]
+        assert list(queue.step().num_scheduled_tokens) == [c.request_id]
+        assert list(queue.step().num_scheduled_tokens) == [a.request_id, b.request_id]
         assert c.is_finished()
+        queue.step()  # Drain the outstanding pair before reseeding its phases.
     for i in range(6):
         assert list(queue.step().num_scheduled_tokens) == [(a, b)[i % 2].request_id]
 
@@ -379,5 +381,58 @@ def test_completed_outputs_match_with_and_without_stagger(monkeypatch, local_mod
                 break
         else:
             pytest.fail("finite requests failed to complete")
+        completed.append([list(r.output_token_ids) for r in requests])
+    assert completed[0] == completed[1]
+
+
+@pytest.mark.parametrize("count", [3, 4, 5, 8])
+@pytest.mark.parametrize("spec", [0, 4])
+def test_multiple_decoders_form_two_balanced_phases(
+    monkeypatch, local_model, count, spec
+):
+    scheduler = make_scheduler(monkeypatch, local_model, spec=spec)
+    queue, requests = prime_pair(scheduler, count=count, accepted=(1, 2, 5))
+    split = (count + 1) // 2
+    groups = [
+        [r.request_id for r in requests[:split]],
+        [r.request_id for r in requests[split:]],
+    ]
+    deferred = requests[split:]
+
+    def states():
+        return [
+            (
+                r.num_computed_tokens,
+                r.num_output_placeholders,
+                r.next_decode_eligible_step,
+                tuple(r.spec_token_ids),
+                tuple(
+                    tuple(g)
+                    for g in scheduler.kv_cache_manager.get_block_ids(r.request_id)
+                ),
+            )
+            for r in deferred
+        ]
+
+    before = states()
+    assert list(queue.step().num_scheduled_tokens) == groups[0]
+    assert states() == before
+    for i in range(11):
+        assert list(queue.step().num_scheduled_tokens) == groups[(i + 1) % 2]
+        assert all(r.num_output_placeholders >= 0 for r in requests)
+
+
+@pytest.mark.parametrize("count", [3, 4, 8])
+def test_grouped_outputs_equal_unsplit_with_rejections(monkeypatch, local_model, count):
+    completed = []
+    for enabled in (False, True):
+        scheduler = make_scheduler(monkeypatch, local_model, enabled=enabled)
+        queue, requests = prime_pair(scheduler, count=count, accepted=(1, 2, 5))
+        for _ in range(400):
+            queue.step()
+            if scheduler.get_num_unfinished_requests() == 0:
+                break
+        else:
+            pytest.fail("finite grouped requests failed to complete")
         completed.append([list(r.output_token_ids) for r in requests])
     assert completed[0] == completed[1]

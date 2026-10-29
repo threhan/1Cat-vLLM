@@ -766,22 +766,25 @@ class Scheduler(SchedulerInterface):
                 budget=self.max_num_scheduled_tokens,
             )
 
-        # Two ready decoders can otherwise remain in the same PP batch,
-        # followed by a feedback-only step, indefinitely. Split only this pure
-        # decode tail: one successful allocation now, the other on the next
-        # scheduling step. Eligibility and speculative state remain unchanged
-        # for the deferred request. Reevaluate after every 3 -> 2 transition;
-        # waiting work and mixed prefill use the existing admission policy.
+        # Ready decoders can otherwise remain in one PP batch followed by
+        # a feedback-only step. When all resident decoders are ready, seed two
+        # balanced batches across the two in-flight frames. Deferred requests
+        # retain their eligibility, drafts and KV state. Normal feedback then
+        # maintains the phases without persistent lane assignments. Waiting
+        # work, mixed prefill and allocation failures keep existing admission.
         stagger_ready_decoders = (
             self.scheduler_config.pp_decode_stagger
             and self.scheduler_config.async_scheduling
             and self.use_v2_model_runner
             and is_pp
             and self.vllm_config.max_concurrent_batches == 2
-            and len(self.running) == len(resident_tokens) == 2
+            and len(self.running) == len(resident_tokens)
+            and len(resident_tokens) >= 2
             and not self.waiting
             and not self.skipped_waiting
         )
+
+        stagger_batch_limit = (len(resident_tokens) + 1) // 2
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -810,11 +813,11 @@ class Scheduler(SchedulerInterface):
 
             if (
                 stagger_ready_decoders
-                and scheduled_running_reqs
+                and len(scheduled_running_reqs) >= stagger_batch_limit
                 and not preempted_reqs
-                and len(self.running) == 2
+                and len(self.running) == len(resident_tokens)
             ):
-                # The earlier request is already allocated and scheduled.
+                # Only successful allocations count toward the first batch.
                 # Do not consume this request's drafts or touch its KV state.
                 req_index += 1
                 continue
