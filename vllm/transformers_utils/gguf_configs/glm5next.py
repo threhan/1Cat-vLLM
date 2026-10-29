@@ -12,8 +12,9 @@ from typing import Any
 
 
 def glm5next_config_dict(metadata: dict[str, Any]) -> dict[str, Any]:
-    arch = "glm5-next"
-    if metadata.get("general.architecture") != arch:
+    # Exporters use both spellings, including the matching metadata prefix.
+    arch = metadata.get("general.architecture")
+    if arch not in ("glm5-next", "glm5next"):
         raise ValueError("GLM5-Next builder received a different architecture")
 
     def required(key):

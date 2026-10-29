@@ -33,6 +33,10 @@ _CONFIG_BUILDERS = {
         "vllm.transformers_utils.gguf_configs.glm5next",
         "glm5next_config_dict",
     ),
+    "glm5next": (
+        "vllm.transformers_utils.gguf_configs.glm5next",
+        "glm5next_config_dict",
+    ),
 }
 _CONFIG_CLASSES = {
     "qwen3_5_text": ("vllm.transformers_utils.configs.qwen3_5", "Qwen3_5TextConfig"),

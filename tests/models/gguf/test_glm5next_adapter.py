@@ -554,3 +554,26 @@ def test_loaded_guard_checks_dense_and_all_bulk_expert_payloads(config):
         adapter.validate_loaded_parameters(model, set(dict(model.named_parameters())))
     with pytest.raises(ValueError, match="loaded-parameter set"):
         adapter.validate_loaded_parameters(model, None)
+
+
+@pytest.mark.parametrize("architecture", ["glm5-next", "glm5next"])
+def test_native_architecture_alias_keeps_config_and_mtp(inventory, architecture):
+    from vllm.config.speculative import SpeculativeConfig
+    from vllm.transformers_utils.gguf_config import supports_native_gguf_config
+
+    metadata = {
+        key.replace("glm5-next.", architecture + ".", 1): value
+        for key, value in inventory["metadata"].items()
+    }
+    metadata["general.architecture"] = architecture
+    assert supports_native_gguf_config(architecture)
+    expected = gguf_config_dict(inventory["metadata"])
+    actual = gguf_config_dict(metadata)
+    assert actual.pop("gguf_architecture") == architecture
+    expected.pop("gguf_architecture")
+    assert actual == expected
+    config = gguf_config_from_metadata(metadata)
+    draft = SpeculativeConfig.hf_config_override(config)
+    assert draft.architectures == ["Glm5NextMTPModel"]
+    assert draft.n_predict == 1
+    assert len(get_gguf_adapter(draft).build_name_map(directory(inventory))) == 31
