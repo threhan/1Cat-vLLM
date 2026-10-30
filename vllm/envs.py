@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from vllm.envs_metadata import bind_env_names, env_var, warn_deprecated_once
 
 if TYPE_CHECKING:
+    VLLM_REASONING_EFFORT_POLICY: str | None = None
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
     VLLM_CPU_CI_ENV: str | None = None
@@ -1349,6 +1350,23 @@ def _resolve_rust_frontend_path() -> str | None:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # Opt-in JSON: budgets, template_efforts, and optional default_effort.
+    # Keeps token caps separate from model-specific prompt effort vocabulary.
+    "VLLM_REASONING_EFFORT_POLICY": env_var(
+        lambda: os.getenv("VLLM_REASONING_EFFORT_POLICY"),
+        description=(
+            "Opt-in JSON mapping for Chat Completions reasoning effort. Keys: "
+            "budgets (effort to token cap), template_efforts (effort to model "
+            "template value), and optional default_effort. Explicit token "
+            "budgets override the map; disabled thinking overrides both."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None; existing reasoning and budget behavior unchanged.",
+        automatic_conditions=(),
+        acceleration_paths=("per-request reasoning budget",),
+        user_visible=True,
+    ),
     "VLLM_SM70_E4M3_LONG_ATTENTION": env_var(
         lambda: os.getenv("VLLM_SM70_E4M3_LONG_ATTENTION"),
         description=(

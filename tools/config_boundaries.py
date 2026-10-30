@@ -9,6 +9,16 @@ The associated contract tests prove that engine calls supply resolved policies.
 
 # (file, lexical scope) -> (lifecycle, domain / admission evidence).
 DYNAMIC_DOMAINS = {
+    (
+        "vllm/entrypoints/openai/chat_completion/protocol.py",
+        "ChatCompletionRequest._resolve_effort_budget",
+    ): (
+        "api_request_admission",
+        "VLLM_REASONING_EFFORT_POLICY only; validated cached deployment policy "
+        "resolves into request-local SamplingParams before engine submission. "
+        "tests/entrypoints/openai/test_reasoning_budget.py covers isolation, "
+        "explicit overrides, off, template mapping, and disabled-policy behavior.",
+    ),
     ("vllm/config/diagnostic_dump.py", "TensorDumpConfig.resolve"): (
         "initialization",
         "DUMP_BINDINGS or the explicit channel bindings",
@@ -277,6 +287,13 @@ def dynamic_domain(site):
 # Parameter boundaries are explicit, not inferred from a spelling such as DEBUG
 # or DDTREE. A dormant declaration is not evidence of algorithm deprecation.
 PARAMETER_BOUNDARIES = {
+    "VLLM_REASONING_EFFORT_POLICY": (
+        "api_request_admission",
+        "Opt-in API transport policy, resolved during Pydantic request validation "
+        "before VllmConfig is available. Parsed as ReasoningBudgetPolicy; only "
+        "the resulting token cap reaches GPU sampling, with no engine-loop "
+        "environment reads. Protocol tests cover the retained boundary.",
+    ),
     "VLLM_SM70_DFLASH2_DIRECT_ATTENTION_OUTPUT": (
         "registered_dormant",
         (

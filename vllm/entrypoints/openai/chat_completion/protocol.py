@@ -13,6 +13,7 @@ from openai.types.chat.chat_completion_audio import (
 from openai.types.chat.chat_completion_message import Annotation as OpenAIAnnotation
 from pydantic import Field, PrivateAttr, model_serializer, model_validator
 
+from vllm import envs
 from vllm.config import ModelConfig
 from vllm.config.utils import replace
 from vllm.entrypoints.chat_utils import (
@@ -30,6 +31,11 @@ from vllm.entrypoints.openai.engine.protocol import (
     StructuralTagResponseFormat,
     ToolCall,
     UsageInfo,
+)
+from vllm.entrypoints.openai.reasoning_budget import (
+    ReasoningBudgetResolution,
+    parse_reasoning_budget_policy,
+    resolve_reasoning_budget,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -465,6 +471,29 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 msg["tool_calls"] = list(tool_calls)
         return self
 
+    _effort_budget: ReasoningBudgetResolution | None = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def _resolve_effort_budget(self) -> "ChatCompletionRequest":
+        raw_policy = envs.VLLM_REASONING_EFFORT_POLICY
+        if raw_policy is None:
+            return self
+        self._effort_budget = resolve_reasoning_budget(
+            parse_reasoning_budget_policy(raw_policy),
+            self.reasoning_effort,
+            self.chat_template_kwargs,
+            self.thinking_token_budget,
+            "thinking_token_budget" in self.model_fields_set,
+        )
+        logger.info(
+            "REASONING_BUDGET effort=%s source=%s budget=%s template_effort=%s",
+            self._effort_budget.effort,
+            self._effort_budget.source,
+            self._effort_budget.budget,
+            self._effort_budget.template_kwargs.get("reasoning_effort"),
+        )
+        return self
+
     _grammar_from_tool_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by ``ToolParser.adjust_request``."""
 
@@ -477,14 +506,22 @@ class ChatCompletionRequest(OpenAIBaseModel):
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
-            reasoning_effort=self.reasoning_effort,
+            reasoning_effort=(
+                self._effort_budget.template_kwargs.get("reasoning_effort")
+                if self._effort_budget is not None
+                else self.reasoning_effort
+            ),
         )
 
         # When reasoning is requested, activate thinking for models whose
         # chat templates require explicit opt-in (e.g., Gemma4 defaults
         # enable_thinking to false). For templates that don't declare the
         # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
+        user_kwargs = (
+            self._effort_budget.template_kwargs
+            if self._effort_budget is not None
+            else self.chat_template_kwargs or {}
+        )
         if self.reasoning_effort is not None and "enable_thinking" not in user_kwargs:
             extra_kwargs["enable_thinking"] = self.reasoning_effort != "none"
 
@@ -492,7 +529,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             chat_template=self.chat_template or default_template,
             chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
+                user_kwargs,
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
@@ -638,7 +675,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
             structured_outputs=self.structured_outputs,
             logit_bias=self.logit_bias,
             bad_words=self.bad_words,
-            thinking_token_budget=self.thinking_token_budget,
+            thinking_token_budget=(
+                self._effort_budget.budget
+                if self._effort_budget is not None
+                else self.thinking_token_budget
+            ),
             allowed_token_ids=self.allowed_token_ids,
             extra_args=extra_args or None,
             skip_clone=True,  # Created fresh per request, safe to skip clone
