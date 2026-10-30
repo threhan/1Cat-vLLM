@@ -317,6 +317,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logprobs_mode=self.model_config.logprobs_mode,
                 num_speculative_tokens=self.num_speculative_steps + 1,
                 use_fp64_gumbel=self.model_config.use_fp64_gumbel,
+                reasoning_config=self.vllm_config.reasoning_config,
             )
             if self.speculative_config is not None:
                 self.rejection_sampler = RejectionSampler(
@@ -985,6 +986,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _remove_request(self, req_id: str) -> bool:
         req_idx = self.req_states.remove_request(req_id)
+        if req_idx is not None and self.sampler is not None:
+            self.sampler.thinking_budget.enabled[req_idx] = False
         if req_idx is None:
             return False
         if self.pp_handler is not None:
@@ -1086,7 +1089,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
                 self.sampler.add_request(
-                    req_index, prompt_len, new_req_data.sampling_params
+                    req_index,
+                    prompt_len,
+                    new_req_data.sampling_params,
+                    new_req_data.prefill_token_ids,
                 )
                 assert self.prompt_logprobs_worker is not None
                 self.prompt_logprobs_worker.add_request(
@@ -1449,6 +1455,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Update the number of computed tokens.
         if self.is_last_pp_rank:
             assert self.sampler is not None
+            self.sampler.thinking_budget.commit(
+                idx_mapping, sampled_tokens, num_sampled
+            )
             output_bin_counts = self.sampler.penalties_state.output_bin_counts
         else:
             output_bin_counts = None

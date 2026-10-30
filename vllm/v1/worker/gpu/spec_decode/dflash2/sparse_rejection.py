@@ -366,6 +366,8 @@ def _supports_sparse_sampling_contract(
 
     sampler = rejection_sampler.sampler
     idx = input_batch.idx_mapping_np
+    if sampler.thinking_budget.has_requests(idx):
+        return False
     states = sampler.sampling_states
     temperatures = states.temperature.np[idx]
     top_k = states.top_k.np[idx]

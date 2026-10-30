@@ -110,11 +110,25 @@ class InputProcessor:
                         "and/or --reasoning-config to use thinking_token_budget."
                     )
                 if self.use_v2_model_runner:
-                    raise ValueError(
-                        "thinking_token_budget is not yet supported by the V2 "
-                        "model runner. Run vLLM with VLLM_USE_V2_MODEL_RUNNER=0 "
-                        "to use thinking_token_budget."
-                    )
+                    reasoning = self.vllm_config.reasoning_config
+                    if (
+                        len(reasoning.reasoning_start_token_ids or []) != 1
+                        or len(reasoning.reasoning_end_token_ids or []) != 1
+                        or reasoning.reasoning_start_token_ids
+                        == reasoning.reasoning_end_token_ids
+                    ):
+                        raise ValueError(
+                            "V2 thinking_token_budget requires distinct single-token "
+                            "reasoning delimiters. Use the V1 runner for other parsers."
+                        )
+                    if (
+                        self.speculative_config is not None
+                        and self.speculative_config.rejection_sample_method
+                        != "standard"
+                    ):
+                        raise ValueError(
+                            "thinking_token_budget requires standard rejection sampling"
+                        )
         elif isinstance(params, PoolingParams):
             supported_pooling_tasks = [
                 task for task in supported_tasks if task in POOLING_TASKS

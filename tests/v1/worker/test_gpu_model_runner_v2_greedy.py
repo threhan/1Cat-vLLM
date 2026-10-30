@@ -15,6 +15,8 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 def _sampler() -> Sampler:
     sampler = object.__new__(Sampler)
+    sampler.greedy_token_fastpath = sampler_module.envs.VLLM_SM70_GREEDY_TOKEN_FASTPATH
+    sampler.thinking_budget = SimpleNamespace(has_requests=lambda _indices: False)
     sampler.compute_nans = False
     sampler.sampling_states = SimpleNamespace(
         temperature=SimpleNamespace(np=np.array([0.0, 0.0], dtype=np.float32)),
@@ -109,6 +111,7 @@ def test_sm70_v2_decode_uses_model_top_tokens(
         "logit_bias",
         "penalty",
         "bad_words",
+        "thinking_budget",
     ],
 )
 def test_sm70_v2_greedy_fastpath_rejects_non_equivalent_sampling(
@@ -136,5 +139,7 @@ def test_sm70_v2_greedy_fastpath_rejects_non_equivalent_sampling(
         sampler.penalties_state.use_penalty[1] = True
     elif blocker == "bad_words":
         sampler.bad_words_state.num_bad_words.np[1] = 1
+    elif blocker == "thinking_budget":
+        sampler.thinking_budget.has_requests = lambda _indices: True
 
     assert not sampler.can_use_sm70_greedy_token_fastpath(input_batch)

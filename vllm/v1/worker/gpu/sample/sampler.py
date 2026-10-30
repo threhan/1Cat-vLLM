@@ -7,6 +7,7 @@ import torch
 import vllm.envs as envs
 from vllm.config.execution_policy import layer_policy
 from vllm.config.model import LogprobsMode
+from vllm.config.reasoning import ReasoningConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
@@ -20,6 +21,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
+from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.states import RequestState
 
 
@@ -33,6 +35,7 @@ class Sampler:
         logprobs_mode: LogprobsMode = "raw_logprobs",
         num_speculative_tokens: int = 1,
         use_fp64_gumbel: bool = False,
+        reasoning_config: ReasoningConfig | None = None,
     ):
         if logprobs_mode not in ("processed_logprobs", "raw_logprobs"):
             raise NotImplementedError(f"Unsupported logprobs_mode: {logprobs_mode}")
@@ -47,10 +50,20 @@ class Sampler:
         self.bad_words_state = BadWordsState(req_states)
         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
         self.num_speculative_tokens = num_speculative_tokens
+        self.thinking_budget = ThinkingBudgetState(
+            max_num_reqs, device, reasoning_config
+        )
 
     def add_request(
-        self, req_idx: int, prompt_len: int, sampling_params: SamplingParams
+        self,
+        req_idx: int,
+        prompt_len: int,
+        sampling_params: SamplingParams,
+        prefill_token_ids: list[int] | None = None,
     ) -> None:
+        self.thinking_budget.add_request(
+            req_idx, sampling_params, prefill_token_ids or [], prompt_len
+        )
         self.sampling_states.add_request(req_idx, sampling_params)
         self.penalties_state.add_request(req_idx, sampling_params)
         self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)
@@ -58,6 +71,7 @@ class Sampler:
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
 
     def apply_staged_writes(self) -> None:
+        self.thinking_budget.apply_staged_writes()
         self.sampling_states.apply_staged_writes()
         self.penalties_state.apply_staged_writes()
         self.logit_bias_state.apply_staged_writes()
@@ -70,6 +84,8 @@ class Sampler:
             return False
 
         req_indices = input_batch.idx_mapping_np
+        if self.thinking_budget.has_requests(req_indices):
+            return False
         if not np.all(self.sampling_states.temperature.np[req_indices] == 0.0):
             return False
         if self.sampling_states.max_num_logprobs(req_indices) != NO_LOGPROBS:
@@ -173,6 +189,11 @@ class Sampler:
             idx_mapping_np,
             input_ids,
             expanded_local_pos,
+        )
+
+        # Enforce the budget on target rows, including speculative prefixes.
+        self.thinking_budget.apply(
+            logits, expanded_idx_mapping, idx_mapping_np, input_ids, expanded_local_pos
         )
 
         # Apply temperature in place.
