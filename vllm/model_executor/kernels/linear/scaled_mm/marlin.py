@@ -134,3 +134,20 @@ class MarlinFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         pass
+
+
+class MarlinWFP8A16LinearKernel(MarlinFP8ScaledMMLinearKernel):
+    """Weight-only FP8 with FP16/BF16 activations on Marlin-capable GPUs.
+
+    Native W8A8 kernels do not implement this contract on Ada or newer GPUs.
+    Bypass only the native-FP8 preference, preserving platform and invariant
+    checks, without globally forcing unrelated NVFP4 MoE kernels to Marlin.
+    """
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if compute_capability is not None and compute_capability < 70:
+            return False, "FP8 Marlin requires compute capability 7.0 or higher"
+        return super().is_supported(compute_capability=None)
