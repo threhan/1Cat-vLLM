@@ -16,7 +16,7 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize(
-    "pool,spec,expected", [(4, 0, 4), (4, 1, 8), (4, 7, 12), (16, 7, 32)]
+    "pool,spec,expected", [(4, 0, 4), (4, 1, 8), (4, 7, 16), (16, 7, 32)]
 )
 def test_model_tail_spec_retains_speculative_history(pool, spec, expected):
     import torch
@@ -25,11 +25,17 @@ def test_model_tail_spec_retains_speculative_history(pool, spec, expected):
     from vllm.v1.core.single_type_kv_cache_manager import KpoolTailManager
 
     config = SimpleNamespace(
+        num_speculative_tokens=spec,
         speculative_config=SimpleNamespace(num_speculative_tokens=spec)
         if spec
-        else None
+        else None,
     )
-    owner = SimpleNamespace(_index_kpool=pool, head_dim=128, dtype=torch.float16)
+    owner = SimpleNamespace(
+        _index_kpool=pool,
+        head_dim=128,
+        dtype=torch.float16,
+        cache_config=SimpleNamespace(block_size=4608),
+    )
     result = Glm5NextTailCache.get_kv_cache_spec(owner, config)
     assert result.block_size == result.sliding_window == expected
     assert result.real_page_size_bytes == expected * 2 * 128 * 2
@@ -189,7 +195,7 @@ def _run_worker():
     # pool completion, reproduces the exact previously failing rollback path.
     for phase in range(pool):
         for accepted in range(8):
-            spec, plain = empty(12), empty(4)
+            spec, plain = empty(16), empty(4)
             start = 4 + phase
             for state in (spec, plain):
                 seed(state[1], [list(range(start))], [1], [0])
@@ -204,7 +210,7 @@ def _run_worker():
 
     # Repeated rejection/partial/full acceptance, reordered request rows,
     # unequal query lengths and padding must not corrupt either request.
-    spec, plain = empty(12), empty(4)
+    spec, plain = empty(16), empty(4)
     starts = [6, 9]
     for state in (spec, plain):
         seed(state[1], [list(range(s)) for s in starts], [1, 2], [0, 1])
@@ -227,7 +233,7 @@ def _run_worker():
     # Prefill chunking and reuse of a previously dirty request slot. The
     # slot's old tail need not be zeroed: seeding the live prefix suffices.
     for chunks in ([2], [1, 1, 5], [4, 4, 5], [3, 17, 2]):
-        spec, plain = empty(12), empty(4)
+        spec, plain = empty(16), empty(4)
         spec[1][1].fill_(999)
         plain[1][1].fill_(999)
         position = 0
@@ -245,7 +251,7 @@ def _run_worker():
 
     # Non-speculative layout retains the original four-slot byte behaviour.
     for phase in range(pool):
-        legacy, expanded = empty(4), empty(12)
+        legacy, expanded = empty(4), empty(16)
         start = 4 + phase
         for state in (legacy, expanded):
             seed(state[1], [list(range(start))], [1], [0])

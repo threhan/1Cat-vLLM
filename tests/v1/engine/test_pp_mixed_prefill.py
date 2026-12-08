@@ -14,7 +14,7 @@ from vllm.v1.engine.mixed_prefill import (
     finish_pp_mixed_prefill_timing,
     start_pp_mixed_prefill_timing,
 )
-from vllm.v1.outputs import MixedPrefillTiming, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, MixedPrefillTiming, ModelRunnerOutput
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -59,12 +59,16 @@ def _engine(outputs):
     core.is_ec_consumer = True
     core.use_spec_decode = True
     core.batch_queue_size = 2
+    core._v41_depth = 2
+    core._v41_micro = False
+    core._v41_skip = 0
     core.batch_queue = deque(maxlen=2)
     core._sm70_async_cpu_trace_step = 0
     core.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=7),
         observability_config=SimpleNamespace(
             runtime_trace=SimpleNamespace(async_cpu=False, async_every=1)
-        )
+        ),
     )
     return core
 
@@ -158,6 +162,8 @@ def test_engine_queue_preserves_batch_timing_and_deferred_mtp_feedback(clock, de
     first_future: Future[ModelRunnerOutput] = Future()
     second_future: Future[ModelRunnerOutput] = Future()
     results = [_result(), _result()]
+    for result in results:
+        result.draft_token_ids = DraftTokenIds([], [])
     core.model_executor.execute_model.side_effect = [Future(), Future()]
     core.model_executor.sample_tokens.side_effect = [first_future, second_future]
     # No response wait while there is room to fill the pipeline.

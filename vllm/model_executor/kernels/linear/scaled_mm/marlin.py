@@ -50,8 +50,10 @@ class MarlinFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         ):
             return (
                 False,
-                "To apply FP8 Marlin on high-capability GPUs, please set "
-                "VLLM_TEST_FORCE_FP8_MARLIN=1",
+                (
+                    "To apply FP8 Marlin on high-capability GPUs, please set "
+                    "VLLM_TEST_FORCE_FP8_MARLIN=1"
+                ),
             )
         return True, None
 

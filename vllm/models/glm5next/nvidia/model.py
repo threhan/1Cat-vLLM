@@ -98,6 +98,7 @@ from .multimodal import (
     Glm5NextMultiModalProcessor,
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
+    max_grid_side,
 )
 
 logger = init_logger(__name__)
@@ -344,11 +345,12 @@ class Glm5NextMoE(nn.Module):
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
-        # The router is always external (self.gate); main's MoERunner expects
-        # pre-computed router_logits, so compute them here unconditionally.
-        router_logits, _ = self.gate(hidden_states)
+        # FusedMoE received self.gate, so its runner computes the router logits
+        # itself and ignores the argument; computing them here as well would run
+        # the router GEMM twice per layer.
+        assert self.experts.is_internal_router
         final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
+            hidden_states=hidden_states, router_logits=hidden_states
         )
 
         if self.is_sequence_parallel and not already_sequence_parallel:
@@ -1495,6 +1497,8 @@ class Glm5NextForConditionalGeneration(
         return Glm5NextForCausalLM.get_mamba_state_copy_func()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        from vllm.transformers_utils.processors.glm5next import Glm5NextProcessor
+
         super(Glm4vForConditionalGeneration, self).__init__()
         config = vllm_config.model_config.hf_config
         multimodal_config = vllm_config.model_config.multimodal_config
@@ -1517,10 +1521,16 @@ class Glm5NextForConditionalGeneration(
             self.visual = StageMissingLayer("vision_tower")
             self._tower_model_names = []
         else:
+            media_processors = Glm5NextProcessor.media_processors_from_pretrained(
+                self.model_config.model
+            )
             with self._mark_tower_model(vllm_config, {"image", "video"}):
                 self.visual = Glm5NextVisionTransformer(
                     config.text_config,
                     config.vision_config,
+                    max_grid_side=max(
+                        max_grid_side(processor) for processor in media_processors
+                    ),
                     # Use the vision subconfig, not the mirrored text epsilon.
                     norm_eps=config.vision_config.rms_norm_eps,
                     # Dense BF16/F16 vision weights must not inherit the text

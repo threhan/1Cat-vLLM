@@ -207,6 +207,7 @@ def test_gguf_loader_honors_draft_model_config(monkeypatch):
         quant_config=SimpleNamespace(unquantized_modules=[]),
     )
     loader = GGUFModelLoader.__new__(GGUFModelLoader)
+    loader.load_config = SimpleNamespace(model_loader_extra_config={})
     monkeypatch.setattr(loader, "_prepare_weights", lambda *_: "draft.gguf")
     monkeypatch.setattr(loader, "_get_gguf_weights_map", lambda *_: {})
     monkeypatch.setattr(loader, "_get_all_gguf_files", lambda *_: [])

@@ -54,7 +54,7 @@ class GGUFModelLoader(BaseModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         extra = load_config.model_loader_extra_config or {}
-        if set(extra) - {"multimodal_safetensors"}:
+        if set(extra) - {"multimodal_safetensors", "engram_path"}:
             raise ValueError(
                 f"Model loader extra config is not supported for "
                 f"load format {load_config.load_format}"
@@ -569,6 +569,36 @@ class GGUFModelLoader(BaseModelLoader):
         if validate is not None:
             validate(model, loaded)
 
+    def _stage_weights_map(self, adapter, model, name_map):
+        """Keep only this pipeline stage's tensors, before any payload is read.
+
+        Other stages' layers are ``PPMissingLayer`` placeholders. An adapter
+        may also drop stage-owned globals (``keep_on_stage``); V4.1 keeps its
+        Engram hash tensors on the first stage only.
+        """
+        from vllm.distributed import get_pp_group
+        from vllm.model_executor.models.utils import is_pp_missing_parameter
+
+        pp = get_pp_group()
+        if pp.world_size == 1:
+            return name_map
+        keep = getattr(adapter, "keep_on_stage", None)
+        result = {
+            raw: name
+            for raw, name in name_map.items()
+            if not is_pp_missing_parameter(name, model)
+            and (keep is None or keep(raw, pp.is_first_rank, pp.is_last_rank))
+        }
+        logger.info(
+            "PP stage %d/%d loads %d of %d GGUF tensors",
+            pp.rank_in_group,
+            pp.world_size,
+            len(result),
+            len(name_map),
+        )
+        self._gguf_prepared_weights_map = result
+        return result
+
     @staticmethod
     def _start_load_sampler():
         """Diagnostic (VLLM_GGUF_LOAD_PROFILE=1): sample the loading thread's
@@ -610,6 +640,10 @@ class GGUFModelLoader(BaseModelLoader):
     def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
+        if (self.load_config.model_loader_extra_config or {}).get(
+            "engram_path"
+        ) and model_config.hf_text_config.model_type != "deepseek_v41_text":
+            raise ValueError("engram_path is supported only by the V4.1 loader")
         device_config = vllm_config.device_config
         self._gguf_tp_size = vllm_config.parallel_config.tensor_parallel_size
         local_model_path = self._prepare_weights(model_config)
@@ -737,6 +771,10 @@ class GGUFModelLoader(BaseModelLoader):
             configure = getattr(adapter, "configure_model", None)
             if configure is not None:
                 configure(weight_model)
+            if adapter is not None:
+                gguf_weights_map = self._stage_weights_map(
+                    adapter, weight_model, gguf_weights_map
+                )
             if (
                 adapter is not None
                 and quant_config.native_expert_storage

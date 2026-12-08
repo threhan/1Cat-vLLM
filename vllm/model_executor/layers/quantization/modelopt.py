@@ -1085,6 +1085,24 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -1773,7 +1791,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             )
 
             reason = nvfp4_skinny_scale_reason(
-                layer.w13_weight_scale_2, layer.w2_weight_scale_2
+                layer.w13_weight_scale_2,
+                layer.w2_weight_scale_2,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
             )
             if reason is not None:
                 if self.moe.moe_backend != "auto":
@@ -1907,6 +1928,24 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -2420,6 +2459,24 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -2608,14 +2665,27 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         proj_name = prefix.rsplit(".", 1)[-1]
         if self.packed_modules_mapping and proj_name in self.packed_modules_mapping:
             algos: set[str] = set()
+            matched_shards: set[str] = set()
+            expected_shards = list(self.packed_modules_mapping[proj_name])
             base = prefix.rsplit(".", 1)[0]
             for base_candidate in self._quantized_layer_prefix_candidates(base):
-                for shard_name in self.packed_modules_mapping[proj_name]:
+                for shard_name in expected_shards:
                     shard_prefix = f"{base_candidate}.{shard_name}"
                     if shard_prefix in self.quantized_layers:
+                        matched_shards.add(shard_name)
                         algos.add(
                             self.quantized_layers[shard_prefix]["quant_algo"].upper()
                         )
+            if algos and len(matched_shards) < len(expected_shards):
+                # Some shards of this fused layer are quantized while others
+                # are absent/unquantized (#649); fail loudly rather than
+                # silently applying a quantized scheme to unquantized shards.
+                missing = [s for s in expected_shards if s not in matched_shards]
+                raise ValueError(
+                    f"Mixed quantized/unquantized shards within fused layer "
+                    f"{prefix}: quantized={sorted(matched_shards)} ({algos}), "
+                    f"unquantized={missing}. All shards must share one scheme."
+                )
             if len(algos) == 1:
                 return algos.pop()
             if len(algos) > 1:
@@ -2684,6 +2754,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 return ModelOptNvFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)
+            if quant_algo:
+                raise ValueError(
+                    f"Unsupported quant_algo {quant_algo!r} for layer {prefix!r} "
+                    "in ModelOpt mixed precision config."
+                )
             # Layer not in quantized_layers — leave unquantized
             return UnquantizedLinearMethod()
 

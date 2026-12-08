@@ -10,11 +10,11 @@ capability of the device the ops run on.
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.platforms.interface import DeviceCapability
 from vllm.vllm_flash_attn import flash_attn_interface as fai
 
 
@@ -53,9 +53,9 @@ def test_loader_picks_the_devices_library_once(monkeypatch, tmp_path: Path):
     stub.write_text("LOADED_FOR = 'sm75'\n")
     asked: list[int | None] = []
 
-    def capability(device: int | None):
+    def capability(device: int | None) -> DeviceCapability:
         asked.append(device)
-        return SimpleNamespace(major=7, minor=5)
+        return DeviceCapability(7, 5)
 
     monkeypatch.setattr(fai.current_platform, "get_device_capability", capability)
     monkeypatch.setattr(
@@ -74,6 +74,11 @@ def test_ensure_loads_the_current_devices_library_once(monkeypatch):
     loaded: list[torch.device] = []
     monkeypatch.setattr(fai, "_fa2_loaded_capability", None)
 
+    def forbidden():
+        raise AssertionError("Capability probing must not initialize CUDA")
+
+    monkeypatch.setattr(fai.torch.accelerator, "current_device_index", forbidden)
+
     def load(device: torch.device) -> None:
         loaded.append(device)
         fai._fa2_loaded_capability = (7, 0)
@@ -84,13 +89,62 @@ def test_ensure_loads_the_current_devices_library_once(monkeypatch):
     assert loaded == [torch.device("cuda")]
 
 
+def test_capability_report_uses_the_device_library_owner(monkeypatch):
+    from vllm.sm70_profiles.acceleration import _native_capabilities
+
+    class OwnerReached(Exception):
+        pass
+
+    def owner():
+        raise OwnerReached
+
+    monkeypatch.setattr(fai, "ensure_fa2_library_loaded", owner)
+    # Stop before companion queries: even when FA2 has not been imported,
+    # the report must delegate registration to the single per-device loader.
+    with pytest.raises(OwnerReached):
+        _native_capabilities(16, None)
+
+
 def test_loader_refuses_a_capability_without_library(monkeypatch):
     monkeypatch.setattr(
         fai.current_platform,
         "get_device_capability",
-        lambda device: SimpleNamespace(major=7, minor=5),
+        lambda device: DeviceCapability(7, 5),
     )
     monkeypatch.setattr(fai, "_fa2_library_path", lambda cap: None)
     with pytest.raises(ImportError, match="7.5"):
         fai.load_fa2_library(torch.device("cuda:0"))
     assert fai._fa2_loaded_capability is None
+
+
+def test_loader_reports_unknown_capability_without_creating_context(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Library selection must not create a CUDA context")
+
+    monkeypatch.setattr(fai.torch.cuda, "_lazy_init", forbidden)
+    monkeypatch.setattr(fai.current_platform, "get_device_capability", lambda _: None)
+    with pytest.raises(ImportError, match="Cannot determine FA2 device capability"):
+        fai.load_fa2_library(torch.device("cuda"))
+
+
+@pytest.mark.parametrize("capability, supported", [(70, False), (75, True)])
+def test_support_query_does_not_initialize_cuda(monkeypatch, capability, supported):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Support queries must not create a CUDA context")
+
+    monkeypatch.setattr(fai, "FA2_AVAILABLE", True)
+    monkeypatch.setattr(fai.torch.cuda, "_lazy_init", forbidden)
+    monkeypatch.setattr(fai.torch.accelerator, "current_device_index", forbidden)
+    monkeypatch.setattr(fai.current_platform, "resolve_device_id", lambda _: 2)
+    monkeypatch.setattr(
+        fai.current_platform,
+        "get_device_capability",
+        lambda device_id=None: DeviceCapability(capability // 10, capability % 10),
+    )
+    monkeypatch.setattr(
+        fai.current_platform,
+        "has_device_capability",
+        lambda threshold, device: capability >= threshold,
+    )
+    monkeypatch.setattr(fai, "_fa2_library_path", lambda _: "installed")
+    assert fai._is_fa2_supported()[0] is supported

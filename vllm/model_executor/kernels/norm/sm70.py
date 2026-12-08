@@ -31,9 +31,27 @@ _PP7_EXACT_NORM_AVAILABLE = hasattr(torch.ops.vllm_pp7, "rmsnorm_gated_exact_out
 
 @torch.compiler.assume_constant_result
 def _sm70_gated_norm_device_supported(device_id: int | None) -> bool:
-    # Capability is static for the device guarded by the compiled tensor input.
-    # Do not trace the platform's cached NVML/PyTorch capability query.
+    # Device capability is static for the guarded tensor input. Keep the
+    # platform's NVML/PyTorch query outside the traced graph.
     return current_platform.is_device_capability(70, device_id=device_id)
+
+
+@torch.compiler.assume_constant_result
+def _sm70_gated_norm_native_max_rows() -> int:
+    capacity = getattr(torch.ops._C, "sm70_rmsnorm_gated_exact_max_rows", None)
+    if capacity is not None:
+        return int(capacity())
+    # Older deployed binaries do not expose their capacity. The original
+    # exact kernel guarantees these rows; the additive provider covers more.
+    return 192 if hasattr(torch.ops._C, "sm70_rmsnorm_gated_exact_out") else 0
+
+
+@torch.compiler.assume_constant_result
+def _sm70_gated_norm_max_rows() -> int:
+    return max(
+        _sm70_gated_norm_native_max_rows(),
+        3072 if _PP7_EXACT_NORM_AVAILABLE else 0,
+    )
 
 
 def _sm70_gated_norm_shape_supported(
@@ -42,7 +60,7 @@ def _sm70_gated_norm_shape_supported(
     return bool(
         z is not None
         and x.ndim == 2
-        and 1 <= x.shape[0] <= 3072
+        and 1 <= x.shape[0] <= _sm70_gated_norm_max_rows()
         and x.shape[1] == 128
         and z.shape == x.shape
         and weight.shape == (128,)
@@ -84,7 +102,11 @@ def maybe_gated_norm(
         and norm_before_gate
         and activation in ("sigmoid", "silu", "swish")
         and _sm70_gated_norm_shape_supported(x, z, weight)
-        and (not require_extension or x.shape[0] <= 192 or _PP7_EXACT_NORM_AVAILABLE)
+        and (
+            not require_extension
+            or x.shape[0] <= _sm70_gated_norm_native_max_rows()
+            or (_PP7_EXACT_NORM_AVAILABLE and x.shape[0] <= 3072)
+        )
     ):
         return torch.ops.vllm.sm70_rmsnorm_gated_exact(
             x, z, weight, epsilon, activation != "sigmoid"
@@ -99,7 +121,7 @@ def _sm70_rmsnorm_gated_exact_impl(
         "SM70 exact native gated RMSNorm fusion enabled "
         "(N128, sigmoid/SiLU, M1 and batch)."
     )
-    if x.shape[0] > 192:
+    if x.shape[0] > _sm70_gated_norm_native_max_rows():
         if not _PP7_EXACT_NORM_AVAILABLE:
             logger.warning_once(
                 "PP7 extended exact gated norm unavailable; using the native "
@@ -216,7 +238,7 @@ def _use_sm70_dflash2_fixed_gemma_rms(
     return bool(
         sm70_dflash2_enabled("fixed_gemma_rms", policy)
         and (graph if graph is not None else graph_policy()).compile_graph
-        and _sm70_gemma_long_prefill_available()
+        and current_platform.is_device_capability(70)
         and x.is_cuda
         and x.dtype == torch.float16
         and x.ndim == 2
@@ -300,6 +322,35 @@ def _sm70_dflash2_gemma_fused_add_rms_boundary(
     weight: torch.Tensor,
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.device == residual.device == weight.device
+        and x.ndim == 2
+        and 1 <= x.shape[0] < 256
+        and x.shape[1] == 5120
+        and residual.shape == x.shape
+        and weight.shape == (5120,)
+        and x.dtype == torch.float16
+        and residual.dtype == torch.float32
+        and weight.dtype in (torch.float16, torch.float32)
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and hasattr(torch.ops._C, "sm70_local_gemma_fused_add_rms_norm_out")
+    ):
+        normalized_out = torch.empty_like(x)
+        residual_out = torch.empty_like(residual)
+        torch.ops._C.sm70_local_gemma_fused_add_rms_norm_out(
+            normalized_out,
+            residual_out,
+            x,
+            residual,
+            weight,
+            variance_epsilon,
+        )
+        return normalized_out, residual_out
     return _sm70_dflash2_gemma_fused_add_rms_norm(x, residual, weight, variance_epsilon)
 
 
@@ -333,9 +384,7 @@ def _use_sm70_dflash2_gemma_fused_add_rms(
     return bool(
         sm70_dflash2_enabled("fused_gemma_rms", policy)
         and (graph if graph is not None else graph_policy()).compile_graph
-        # Keep the cached platform query out of the AOT fullgraph. The helper
-        # below is explicitly constant-foldable by Dynamo.
-        and _sm70_gemma_long_prefill_available()
+        and current_platform.is_device_capability(70)
         and residual is not None
         and x.is_cuda
         and x.dtype == torch.float16
@@ -353,11 +402,6 @@ def _use_sm70_dflash2_gemma_fused_add_rms(
         and residual.is_contiguous()
         and weight.is_contiguous()
     )
-
-
-@torch.compiler.assume_constant_result
-def _sm70_gemma_long_prefill_available() -> bool:
-    return current_platform.is_device_capability(70)
 
 
 def _sm70_gemma_rms_norm_eager(
@@ -385,6 +429,35 @@ def _sm70_gemma_fused_add_rms_norm_eager(
     weight: torch.Tensor,
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.device == residual.device == weight.device
+        and x.ndim == 2
+        and 1 <= x.shape[0] < 256
+        and x.shape[1] == 5120
+        and residual.shape == x.shape
+        and weight.shape == (5120,)
+        and x.dtype == torch.float16
+        and residual.dtype == torch.float32
+        and weight.dtype in (torch.float16, torch.float32)
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and hasattr(torch.ops._C, "sm70_local_gemma_fused_add_rms_norm_out")
+    ):
+        normalized_out = torch.empty_like(x)
+        residual_out = torch.empty_like(residual)
+        torch.ops._C.sm70_local_gemma_fused_add_rms_norm_out(
+            normalized_out,
+            residual_out,
+            x,
+            residual,
+            weight,
+            variance_epsilon,
+        )
+        return normalized_out, residual_out
     orig_dtype = x.dtype
     gemma_weight = weight.float() + 1.0
     x = x.float() + residual.float() if orig_dtype == torch.float16 else x + residual
@@ -399,12 +472,9 @@ def _sm70_gemma_fused_add_rms_norm_eager_fake(
     weight: torch.Tensor,
     variance_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _sm70_gemma_fused_add_rms_norm_eager(
-        x,
-        residual,
-        weight,
-        variance_epsilon,
-    )
+    del weight, variance_epsilon
+    res_dtype = torch.float32 if x.dtype == torch.float16 else residual.dtype
+    return torch.empty_like(x), torch.empty_like(residual, dtype=res_dtype)
 
 
 def _sm70_gemma_long_prefill_fused_add_rms_norm(
@@ -478,11 +548,15 @@ def use_long_prefill_fused(
     x: torch.Tensor,
     residual: torch.Tensor | None,
 ) -> bool:
+    # Do not trace the opaque long-prefill custom op into torch.compile graphs:
+    # warmup traces at MNBT >= 256, which would freeze out Inductor's fused
+    # decode Gemma RMSNorm kernel for M < 256 (#1658).
     return (
         policy.gemma_long_prefill_fused
+        and not torch.compiler.is_compiling()
         and residual is not None
         and x.is_cuda
-        and _sm70_gemma_long_prefill_available()
+        and current_platform.is_device_capability(70)
         and x.dtype == torch.float16
         and residual.dtype == torch.float32
         and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)

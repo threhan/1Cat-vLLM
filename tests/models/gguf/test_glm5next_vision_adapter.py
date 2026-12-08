@@ -47,7 +47,7 @@ def test_adapter_loads_every_native_vision_parameter(tmp_path, monkeypatch):
     )
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
         tower = vision.Glm5NextVisionTransformer(
-            SimpleNamespace(), config, norm_eps=config.rms_norm_eps
+            SimpleNamespace(), config, max_grid_side=16, norm_eps=config.rms_norm_eps
         )
     path = tmp_path / "mmproj.gguf"
     write_gguf(path, arrays)

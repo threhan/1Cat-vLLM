@@ -30,7 +30,11 @@ _ExpectedFeedback: TypeAlias = tuple[
 
 
 class _Event:
-    pass
+    def __init__(self):
+        self.ready = False
+
+    def query(self):
+        return self.ready
 
 
 class _Stream:
@@ -173,7 +177,7 @@ def test_feedback_ring_reorders_cancels_reuses_and_skips_batches(
 ):
     pair = feedback_pair.make(depth, speculative_steps, packed)
     receiver = pair.receiver
-    expected: deque[_ExpectedFeedback | None] = deque([None] * depth)
+    expected: deque[_ExpectedFeedback] = deque()
     active_receives = 0
     all_discarded = partial_discarded = delivered = 0
     generations = np.zeros(8, dtype=np.int32)
@@ -190,8 +194,10 @@ def test_feedback_ring_reorders_cancels_reuses_and_skips_batches(
                 receiver.on_req_idx_freed(idx)
                 generations[idx] += 1
 
-        previous = expected.popleft()
-        output = receiver.get_prev_sampled_outputs()
+        # The new FIFO contains only actual receives. Keep packets pending
+        # until the engine queue is full to exercise buffer reuse under load.
+        previous = expected.popleft() if len(expected) == depth else None
+        output = receiver.get_prev_sampled_outputs() if previous is not None else None
         if previous is None:
             assert output is None
         else:
@@ -250,7 +256,6 @@ def test_feedback_ring_reorders_cancels_reuses_and_skips_batches(
         if mask is None:
             assert not all_decode
             assert len(pair.sent) == calls_before
-            expected.append(None)
         else:
             active_receives += 1
             assert all_decode == bool(mask.all())
@@ -445,6 +450,47 @@ def test_reuse_orders_main_consumers_before_next_receive(feedback_pair, cancel_a
         ("record_event", receiver.broadcast_stream, event),
     ]
     assert pair.received[0] == pair.received[1]
+
+
+@pytest.mark.parametrize("depth", [2, 4, 7])
+@pytest.mark.parametrize("packed", [False, True])
+def test_ready_fifo_honors_queue_bound_before_reusing_packets(
+    feedback_pair, depth, packed
+):
+    pair = feedback_pair.make(depth, packed=packed)
+    counts = torch.ones(1, dtype=torch.int32)
+
+    def exchange(index, value):
+        pair.exchange(
+            _batch([index]),
+            torch.full((1, 5), value, dtype=torch.int64),
+            counts,
+            counts,
+            torch.full((1, 4), value + 100, dtype=torch.int64),
+        )
+
+    for i in range(depth):
+        exchange(i, i + 10)
+    # Physical PP=7 must not defer consumption beyond the smaller packet ring.
+    outputs = pair.receiver.drain_ready_sampled_outputs()
+    assert len(outputs) == 1
+    assert outputs[0]["sampled_tokens"].tolist() == [[10] * 5]
+    exchange(7, 77)
+    # The oldest buffer was reused, while every other pending packet is intact.
+    assert [slot.sampled_tokens[0, 0].item() for slot in pair.receiver.queue] == (
+        list(range(11, 10 + depth)) + [77]
+    )
+    outputs = pair.receiver.drain_ready_sampled_outputs({7})
+    assert [o["sampled_tokens"][0, 0].item() for o in outputs] == (
+        list(range(11, 10 + depth)) + [77]
+    )
+    assert not pair.receiver.queue
+    exchange(0, 88)
+    assert pair.receiver.drain_ready_sampled_outputs() == []
+    pair.receiver.queue[0].event.ready = True
+    ready = pair.receiver.drain_ready_sampled_outputs()
+    assert len(ready) == 1
+    assert ready[0]["sampled_tokens"].tolist() == [[88] * 5]
 
 
 @pytest.mark.parametrize(

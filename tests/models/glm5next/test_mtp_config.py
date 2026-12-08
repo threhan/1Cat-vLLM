@@ -69,10 +69,12 @@ def test_config_import_does_not_import_model_implementation():
         [
             sys.executable,
             "-c",
-            "import sys; "
-            "from vllm.transformers_utils.configs.glm5_next import Glm5NextConfig; "
-            "assert 'vllm.models.glm5next.nvidia.model' not in sys.modules; "
-            "assert Glm5NextConfig().get_text_config().hidden_size == 4096",
+            (
+                "import sys; "
+                "from vllm.transformers_utils.configs.glm5_next import Glm5NextConfig; "
+                "assert 'vllm.models.glm5next.nvidia.model' not in sys.modules; "
+                "assert Glm5NextConfig().get_text_config().hidden_size == 4096"
+            ),
         ],
         check=True,
     )

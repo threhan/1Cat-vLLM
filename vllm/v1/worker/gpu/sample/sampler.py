@@ -61,6 +61,9 @@ class Sampler:
         sampling_params: SamplingParams,
         prefill_token_ids: list[int] | None = None,
     ) -> None:
+        # The input processor runs the same check, so this only fires for a
+        # request that bypassed it; fail before staging any of its state.
+        sampling_params.verify_v2_sampler_capacity()
         self.thinking_budget.add_request(
             req_idx, sampling_params, prefill_token_ids or [], prompt_len
         )

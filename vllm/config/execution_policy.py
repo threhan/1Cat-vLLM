@@ -88,7 +88,9 @@ class ExecutionPolicy(BaseExecutionPolicy):
 class GraphPolicy(ExecutionPolicy):
     """Execution policy owned by compilation_config.runtime."""
 
-    legacy_inputs: dict[str, str | None] = Field(default_factory=dict, init=False)
+    legacy_inputs: dict[str, str | None] = Field(
+        default_factory=dict, init=False, repr=False
+    )
     """Original graph inputs for existing native parser projections."""
     decode_partition: int | None = Field(default=None, init=False)
     """Parsed partition override; None retains dynamic context selection."""
@@ -361,6 +363,13 @@ class LayerExecutionPolicy(ExecutionPolicy):
             deferred_errors=self.provider_errors,
         )
         super().resolve()
+        if self.sources.get("mhc_fused_post_dot") == "default":
+            # Resolve the effective default before hashing/worker transfer.
+            self.mhc_fused_post_dot = True
+        if self.sources.get("mhc_native_verify") == "default":
+            self.mhc_native_verify = True
+        if self.sources.get("mhc_pre_threads") == "default":
+            self.mhc_pre_threads = 1024
         from vllm import envs
 
         if "dense_log_enabled" not in self.sources:
@@ -792,6 +801,7 @@ POLICY_OWNERS = {
     "offload_config.ple": "PlePlacementPolicy",
     "attention_config.flash_v100": "FlashV100Policy",
     "attention_config.sm70_triton": "Sm70TritonAttentionPolicy",
+    "attention_config.v41_index_tiled": "V41IndexTiledPolicy",
     "attention_config.flash_v100.turboquant": "TurboQuantRuntimePolicy",
 }
 

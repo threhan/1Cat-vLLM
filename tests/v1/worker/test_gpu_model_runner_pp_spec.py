@@ -68,6 +68,8 @@ def _make_runner(rank: int, num_spec_tokens: int):
 
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.device = torch.device("cpu")
+    runner.model = SimpleNamespace()
+    runner.model_config = SimpleNamespace(get_vocab_size=lambda: 128)
     runner.num_spec_tokens = num_spec_tokens
     runner.requests = {
         req_id: _FakeRequest([10 * (i + 1) + j for j in range(PROMPT_LEN)])
@@ -75,6 +77,7 @@ def _make_runner(rank: int, num_spec_tokens: int):
     }
     runner.input_batch = SimpleNamespace(
         num_reqs=NUM_REQS,
+        vocab_size=128,
         req_ids=list(REQ_IDS),
         num_tokens_no_spec=np.full(NUM_REQS, PROMPT_LEN, dtype=np.int32),
         is_token_ids=np.zeros((NUM_REQS, 16), dtype=bool),
@@ -95,24 +98,24 @@ def _run_last_rank(runner) -> None:
     # Round A: speculative round with a narrower sampler output.
     runner._draft_token_ids = torch.tensor(DRAFTS, dtype=torch.int64)
     runner._pp_broadcast_prev_sampled_token_ids(
-        torch.tensor(SAMPLED, dtype=torch.int64)
+        torch.tensor(SAMPLED, dtype=torch.int64), None
     )
     runner._pp_broadcast_draft_token_ids()
     # Round B: same payload; the receiver has no stashed scheduler_output.
     runner._pp_broadcast_prev_sampled_token_ids(
-        torch.tensor(SAMPLED, dtype=torch.int64)
+        torch.tensor(SAMPLED, dtype=torch.int64), None
     )
     runner._pp_broadcast_draft_token_ids()
     # Round C: list-form drafts (ngram) travel as zeros.
     runner._draft_token_ids = [[1], [2], [3]]
     runner._pp_broadcast_prev_sampled_token_ids(
-        torch.tensor(SAMPLED, dtype=torch.int64)
+        torch.tensor(SAMPLED, dtype=torch.int64), None
     )
     runner._pp_broadcast_draft_token_ids()
     # Round D: no speculative decoding, the plain [num_reqs, 1] path.
     runner.num_spec_tokens = 0
     runner._pp_broadcast_prev_sampled_token_ids(
-        torch.tensor([[5], [9], [11]], dtype=torch.int32)
+        torch.tensor([[5], [9], [11]], dtype=torch.int32), None
     )
 
 
@@ -121,10 +124,8 @@ def _run_non_last_rank(runner) -> None:
     runner._copy_valid_sampled_token_count = lambda ids, counts: recorded.update(
         next_token_ids=ids.clone(), counts=counts.clone()
     )
-    runner._update_states_after_model_execute = (
-        lambda sampled, scheduler_output: recorded.update(
-            sampled=sampled.clone(), scheduler_output=scheduler_output
-        )
+    runner._update_states_after_model_execute = lambda sampled, scheduler_output: (
+        recorded.update(sampled=sampled.clone(), scheduler_output=scheduler_output)
     )
 
     # Round A

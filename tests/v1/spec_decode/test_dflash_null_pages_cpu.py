@@ -60,6 +60,9 @@ def _run_worker():
             owner.num_kv_cache_groups = 1
             owner.blocks_per_kv_block = [blocks_per_page]
             owner.num_blocks = NS(np=np.zeros((1, 2), dtype=np.int32))
+            owner.cpu_block_tables = [
+                np.zeros((2, len(physical_ids) * blocks_per_page), dtype=np.int32)
+            ]
             owner.block_tables = [
                 NS(
                     stage_write=lambda req, start, ids, tables=tables: tables[

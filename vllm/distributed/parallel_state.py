@@ -156,6 +156,28 @@ def all_reduce_sum2_fake(
     return torch.empty_like(tensor_a)
 
 
+def all_reduce_gemma_rms_norm(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_name: str,
+    allow_shard_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    if group.device_communicator is None:
+        raise ValueError("No device communicator found")
+    fused_op = getattr(group.device_communicator, "all_reduce_gemma_rms_norm", None)
+    if fused_op is None:
+        raise RuntimeError("Device communicator lacks fused all-reduce RMSNorm")
+    if allow_shard_residual:
+        return fused_op(tensor, residual, weight, epsilon, True)
+    return fused_op(tensor, residual, weight, epsilon)
+
+
 def sm70_tp2_all_reduce_gemma_rms_norm(
     tensor: torch.Tensor,
     residual: torch.Tensor,
@@ -172,7 +194,19 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
     )
 
 
-def sm70_tp2_all_reduce_gemma_rms_norm_fake(
+def all_reduce_gemma_rms_norm_fake(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_name: str,
+    allow_shard_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del weight, epsilon, group_name, allow_shard_residual
+    return torch.empty_like(tensor), torch.empty_like(residual, dtype=torch.float32)
+
+
+def tp2_all_reduce_gemma_rms_norm_fake(
     tensor: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -421,9 +455,15 @@ direct_register_custom_op(
 )
 
 direct_register_custom_op(
+    op_name="all_reduce_gemma_rms_norm",
+    op_func=all_reduce_gemma_rms_norm,
+    fake_impl=all_reduce_gemma_rms_norm_fake,
+)
+
+direct_register_custom_op(
     op_name="sm70_tp2_all_reduce_gemma_rms_norm",
     op_func=sm70_tp2_all_reduce_gemma_rms_norm,
-    fake_impl=sm70_tp2_all_reduce_gemma_rms_norm_fake,
+    fake_impl=tp2_all_reduce_gemma_rms_norm_fake,
 )
 
 direct_register_custom_op(
@@ -1531,6 +1571,9 @@ class GroupCoordinator:
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.mq_broadcaster is not None:
+            self.mq_broadcaster.shutdown()
+            if self.mq_broadcaster.buffer is not None:
+                self.mq_broadcaster.buffer.close()
             self.mq_broadcaster = None
 
     def prepare_communication_buffer_for_model(self, model: torch.nn.Module):
@@ -2383,7 +2426,10 @@ def destroy_model_parallel():
 
 
 def destroy_distributed_environment():
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _INNER_DP_WORLD, _NODE_COUNT
+    if _INNER_DP_WORLD is not None and _INNER_DP_WORLD is not _WORLD:
+        _INNER_DP_WORLD.destroy()
+    _INNER_DP_WORLD = None
     if _WORLD:
         _WORLD.destroy()
     _WORLD = None

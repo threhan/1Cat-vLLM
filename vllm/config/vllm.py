@@ -79,6 +79,8 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 # Compatibility exports: ownership lives with model and platform adapters.
@@ -505,6 +507,14 @@ class VllmConfig:
         default_factory=dict, init=False, repr=False, exclude=True
     )
     """Diagnostic route capabilities, excluded from the computation graph hash."""
+    sm70_auto_profile_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Zero-env-var SM70 auto-profile decisions, excluded from compile hash."""
+    sm70_admission_report: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False, exclude=True
+    )
+    """Preflight hardware admission summary, excluded from compile hash."""
     is_speculative_draft: bool = Field(default=False, repr=False, exclude=True)
     """Internal proposer config; target release-profile requirements do not apply.
 
@@ -657,8 +667,12 @@ class VllmConfig:
         pp_depth = self.scheduler_config.pp_async_queue_depth
         if pp_size > 1 and pp_depth is not None:
             return pp_depth
+        if envs.VLLM_V41_PP_SERIAL == "1":
+            return 1
         if pp_size <= 1 and self.scheduler_config.async_scheduling:
             return max(2, self.scheduler_config.sm70_queue_depth())
+        if envs.VLLM_V41_PP_MICRO == "1" and envs.VLLM_V41_PP_AHEAD == "1":
+            return 2 * pp_size
         return pp_size
 
     def _validate_pp_decode_stagger(self) -> None:
@@ -754,12 +768,33 @@ class VllmConfig:
             else []
         )
         is_qwen4_exp = any(
-            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+            architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for architecture in architectures
         )
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
         )
+        has_draft_vocab = (
+            self.speculative_config is not None
+            and self.speculative_config.draft_token_map is not None
+        )
+        is_mrv2_inkling2_dspark = self._is_inkling2_dspark()
+        is_mrv2_suffix = False
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.method == "suffix"
+        ):
+            from vllm.utils.import_utils import has_arctic_inference
+
+            is_mrv2_suffix = not has_arctic_inference()
         if use_v2_model_runner is not None:
+            if is_mrv2_inkling2_dspark and not use_v2_model_runner:
+                raise ValueError(
+                    "method='dspark' for Inkling2 is implemented only by Model "
+                    "Runner V2."
+                )
+            if has_draft_vocab and not use_v2_model_runner:
+                raise ValueError("draft_token_map requires Model Runner V2.")
             if is_qwen4_exp and not use_v2_model_runner:
                 raise ValueError(
                     "Qwen4Exp requires Model Runner V2 for its QSA ring cache "
@@ -775,7 +810,17 @@ class VllmConfig:
         # The old V1 flat-DFlash route is intentionally removed. Force every
         # method='dflash' checkpoint through the MRV2 speculator and fail in
         # _validate_v2_model_runner if another configured feature is unsupported.
-        if is_mrv2_dflash:
+        if (
+            is_mrv2_dflash
+            or has_draft_vocab
+            or is_mrv2_inkling2_dspark
+            or is_mrv2_suffix
+        ):
+            return True
+
+        # The model adapter qualifies its speculative metadata, graphs and
+        # sampling contract before selecting the runner.
+        if self.kernel_config.prefer_speculative_runner(self):
             return True
 
         if not self._is_default_v2_model_runner_model():
@@ -798,6 +843,14 @@ class VllmConfig:
 
         return True
 
+    def _is_inkling2_dspark(self) -> bool:
+        spec = self.speculative_config
+        if spec is None or spec.method != "dspark" or spec.draft_model_config is None:
+            return False
+        return getattr(spec.draft_model_config.hf_config, "model_type", None) == (
+            "inkling2_dspark"
+        )
+
     def _is_default_v2_model_runner_model(self) -> bool:
         model_config = self.model_config
         if model_config is None:
@@ -816,7 +869,9 @@ class VllmConfig:
         # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
-        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+        if any(
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor")) for arch in architectures
+        ):
             return True
 
         return not model_config.is_moe and not model_config.is_quantized
@@ -1110,9 +1165,10 @@ class VllmConfig:
         # expandable_segments off around its pool (see #40812), so the KV
         # cache allocated within that context lands on stable physical pages
         # even when the env var is set.
-        if "expandable_segments:True" not in os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", ""
-        ):
+        alloc_conf = os.environ.get(
+            "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
+        )
+        if "expandable_segments:True" not in alloc_conf:
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
@@ -1182,9 +1238,18 @@ class VllmConfig:
             self.cache_config.cache_dtype = "auto"
             self.cache_config.cache_dtype_from_checkpoint = False
 
-        from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_auto_e4m3
+        from vllm.models.qwen4_exp.common.kv_policy import (
+            resolve_qsa_auto_e4m3,
+            resolve_qsa_auto_int8,
+        )
 
-        if resolve_qsa_auto_e4m3(self):
+        if resolve_qsa_auto_int8(self):
+            logger.info_once(
+                "Defaulting SM70 QSA main KV storage to per-token-head INT8 "
+                "(int8_per_token_head); pass --kv-cache-dtype explicitly to "
+                "override."
+            )
+        elif resolve_qsa_auto_e4m3(self):
             logger.info_once(
                 "Defaulting calibrated QSA main KV storage to E4M3; "
                 "activations and recurrent states retain their precision."
@@ -1194,6 +1259,8 @@ class VllmConfig:
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.
         self.parallel_config.set_dcp_defaults()
+
+        self.kernel_config.resolve_speculative_defaults(self)
 
         if self.kernel_config.resolve_attention_history(self):
             policy = self.kernel_config
@@ -1240,7 +1307,12 @@ class VllmConfig:
         )
         self.kernel_config.capture_provider_inputs()
         self.kernel_config.sm70_nvfp4.resolve(
-            qualified=sm70_dflash2_nvfp4_qualified(self), active=False
+            qualified=sm70_dflash2_nvfp4_qualified(self),
+            active=False,
+            enforce_eager=(
+                self.model_config is not None and self.model_config.enforce_eager
+            ),
+            kv_cache_memory_bytes=self.cache_config.kv_cache_memory_bytes,
         )
         if self.model_config is not None and self.model_config.quantization == "awq":
             self.kernel_config.sm70_awq.resolve()
@@ -1766,7 +1838,12 @@ class VllmConfig:
         bind_moe_diagnostics(
             self.kernel_config, self.observability_config.runtime_trace
         )
-        self.kernel_config.resolve_gdn(self.model_config, self.additional_config)
+        self.kernel_config.resolve_gdn(
+            self.model_config,
+            self.additional_config,
+            self.speculative_config,
+            self.parallel_config,
+        )
         if self.speculative_config is not None:
             self.speculative_config.resolve_execution_policy()
 
@@ -2490,11 +2567,16 @@ class VllmConfig:
             # TODO: ngram / ngram_gpu are not supported by the v2 model runner yet
             if speculative_config.method in ("ngram", "ngram_gpu"):
                 unsupported.append("ngram/ngram_gpu speculative decoding")
-            elif speculative_config.method not in (
-                "eagle",
-                "eagle3",
-                "mtp",
-                "dflash",
+            elif (
+                speculative_config.method
+                not in (
+                    "eagle",
+                    "eagle3",
+                    "mtp",
+                    "dflash",
+                    "suffix",
+                )
+                and not self._is_inkling2_dspark()
             ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 
@@ -2502,6 +2584,7 @@ class VllmConfig:
             if (
                 speculative_config.parallel_drafting
                 and speculative_config.method != "dflash"
+                and not self._is_inkling2_dspark()
             ):
                 unsupported.append("parallel drafting for speculative decoding")
 

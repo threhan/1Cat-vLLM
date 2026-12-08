@@ -47,6 +47,7 @@ class SM70TurboMindLinearState:
     # QPN2 launch configuration (split-K, independent accumulator chains).
     split_k: int = 0
     accumulator_chains: int = 0
+    qpn4_lazy_dense_workspace: bool = False
     native_ops: "NativeBindings" = field(init=False, repr=False, compare=False)
     provider: "PreparedLinearProvider" = field(init=False, repr=False, compare=False)
 
@@ -153,26 +154,40 @@ def use_batched_gemm_layouts() -> bool:
     return bool(layer_policy().batch_gemm_layouts) and is_exact_sm70_cuda_platform()
 
 
-def use_native_qpn_layouts() -> bool:
-    """Use one native layout for the qualified TP4, at-most-M32 verifier.
+def use_native_qpn_layouts(*, allow_large_batches: bool = False) -> bool:
+    """Use one resident native QPN layout when native decode + bounded prefill
+    cover the configured workload across tensor-parallel degrees.
 
-    Larger batch capacities retain their existing prepared batch GEMMs until
-    the packed-only fallback is admitted at those decode shapes.
+    FP8 keeps ``allow_large_batches=False`` so >32-row batches retain their
+    prepared TurboMind batch GEMM, whereas NVFP4 native QPN2 + bounded prefill
+    is admitted across all speculative widths, TP sizes, and batch capacities.
     """
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    if config is None or config.speculative_config is None:
+    if config is None:
         return False
-    text = config.model_config.hf_text_config
-    return bool(
+    model_config = getattr(config, "model_config", None)
+    scheduler_config = getattr(config, "scheduler_config", None)
+    if model_config is None or scheduler_config is None:
+        return False
+    text = getattr(model_config, "hf_text_config", None)
+    hidden_size = getattr(text, "hidden_size", None)
+    if not (
         is_exact_sm70_cuda_platform()
-        and config.parallel_config.tensor_parallel_size == 4
-        and config.scheduler_config.max_num_seqs <= 4
-        and config.speculative_config.num_speculative_tokens == 7
-        and getattr(text, "hidden_size", None) == 5120
-        and getattr(text, "model_type", None) == "qwen3_5_text"
-    )
+        and isinstance(hidden_size, int)
+        and hidden_size >= 1024
+        and hidden_size % 128 == 0
+    ):
+        return False
+    if allow_large_batches:
+        return True
+    spec = getattr(config, "speculative_config", None)
+    if spec is None:
+        return False
+    steps = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+    max_seqs = int(getattr(scheduler_config, "max_num_seqs", 0) or 0)
+    return 0 < max_seqs * (steps + 1) <= 32
 
 
 def fp8_backend_enabled() -> bool:
@@ -354,6 +369,7 @@ def _store_state(
     prescaled_scales: bool = False,
     split_k: int = 0,
     accumulator_chains: int = 0,
+    qpn4_lazy_dense_workspace: bool = False,
 ) -> None:
     state = SM70TurboMindLinearState(
         weight=weight,
@@ -370,6 +386,7 @@ def _store_state(
         prescaled_scales=prescaled_scales,
         split_k=split_k,
         accumulator_chains=accumulator_chains,
+        qpn4_lazy_dense_workspace=qpn4_lazy_dense_workspace,
     )
     setattr(layer, STATE_ATTR, state)
 
@@ -382,6 +399,7 @@ def prepare_gptq_linear(
     layer: torch.nn.Module,
     group_size: int,
     interleave_gated_silu: bool = False,
+    symmetric: bool = False,
 ) -> None:
     if group_size not in GPTQ_GROUP_SIZES:
         raise RuntimeError(
@@ -396,7 +414,13 @@ def prepare_gptq_linear(
 
     qweight = unpack_gptq_weight(layer.qweight.data)
     scales = layer.scales.data.to(torch.float16).contiguous()
-    zeros = unpack_gptq_zeros(layer.qzeros.data)
+    # Symmetric GPTQ/AutoRound (is_sym=True) uses implicit zero-point 8 and may
+    # leave layer.qzeros uninitialized or packed with 0x88888888 (#719).
+    zeros = (
+        symmetric_int4_zeros_like(scales)
+        if symmetric
+        else unpack_gptq_zeros(layer.qzeros.data)
+    )
     tm_weight, tm_scales, meta = sm70_ops.uint4_sm70_prepare(
         qweight, scales, zeros, group_size, interleave_gated_silu
     )
@@ -552,9 +576,9 @@ def prepare_nvfp4_linear(
     )
 
 
-# Mirror of ``kQpn2DispatchMaxRows`` in nvfp4_qpn2_sm70.cu: rows up to this
-# take the QPN2 decode kernels, larger M takes the dense prefill.
-QPN2_DISPATCH_MAX_ROWS = 32
+# Compatibility export for the Python QPN2 dispatch range. Each native
+# launch remains bounded at 32 rows; the no-copy provider chunks up to 128.
+QPN2_DISPATCH_MAX_ROWS = 128
 QPN2_GROUP_SIZE = 16
 
 # Launch configurations (split-K, accumulator chains) measured on the
@@ -563,6 +587,8 @@ _QPN2_LAUNCH_TABLE: dict[tuple[int, int], tuple[int, int]] = {
     (1536, 5120): (16, 2),
     (4352, 5120): (16, 2),
     (5120, 8704): (8, 2),
+    (5120, 8256): (16, 2),
+    (5120, 4128): (16, 2),
     (5120, 4096): (16, 2),
     (5120, 2048): (32, 2),
     (5120, 62080): (8, 1),
@@ -760,17 +786,38 @@ def apply_prepared_fp8_qpn8_linear(
     return out.reshape(x.shape[:-1] + (state.output_size,))
 
 
-def get_nvfp4_qpn4_dense_workspace(weight: torch.Tensor) -> torch.Tensor | None:
-    device_index = weight.device.index
-    if device_index is None:
-        device_index = torch.accelerator.current_device_index()
+def get_nvfp4_qpn4_dense_workspace(
+    weight: torch.Tensor, *, temporary: bool = False
+) -> torch.Tensor | None:
+    """Admit the bounded workspace, optionally without retaining an allocation.
+
+    Temporary admission uses the same bound as resident admission. The caller
+    must drop the probe before preparing weights; neither pool nor layer owns it.
+    """
     elements = max(NVFP4_QPN4_DENSE_WORKSPACE_ELEMENTS, weight.numel() * 2)
-    cache_key = (device_index, torch.float16, elements)
-    workspace = workspace_pool(
-        "_nvfp4_qpn4_dense_workspaces", _nvfp4_qpn4_dense_workspaces
-    ).get(cache_key)
-    if workspace is not None:
-        return workspace
+    if not temporary:
+        # Share the unified FP16 linear prefill dense workspace with FP8 QPN8
+        # and NVFP4 native routes instead of retaining a second 85-170 MiB
+        # buffer per device (all linear layers execute serially on the model stream).
+        from vllm.model_executor.kernels.linear.qpn.fp8 import (
+            _get_sm70_fp8_prefill_exact_dense_workspace,
+        )
+
+        shared = _get_sm70_fp8_prefill_exact_dense_workspace(
+            weight, min_elements=elements
+        )
+        if shared is not None:
+            return shared
+        device_index = weight.device.index
+        if device_index is None:
+            device_index = torch.accelerator.current_device_index()
+        cache_key = (device_index, torch.float16, elements)
+        pool = workspace_pool(
+            "_nvfp4_qpn4_dense_workspaces", _nvfp4_qpn4_dense_workspaces
+        )
+        workspace = pool.get(cache_key)
+        if workspace is not None:
+            return workspace
     try:
         workspace = torch.empty(
             (elements,),
@@ -779,15 +826,14 @@ def get_nvfp4_qpn4_dense_workspace(weight: torch.Tensor) -> torch.Tensor | None:
         )
     except torch.OutOfMemoryError:
         return None
-    workspace_pool("_nvfp4_qpn4_dense_workspaces", _nvfp4_qpn4_dense_workspaces)[
-        cache_key
-    ] = workspace
+    if not temporary:
+        pool[cache_key] = workspace
     return workspace
 
 
 def prepare_nvfp4_qpn4_linear(
     layer: torch.nn.Module,
-    workspace: torch.Tensor,
+    workspace: torch.Tensor | None,
     gated_silu: bool,
 ) -> None:
     """Replace one accepted NVFP4 dense weight with memory-neutral QPN4."""
@@ -814,7 +860,8 @@ def prepare_nvfp4_qpn4_linear(
         packed_weight, packed_scales = sm70_ops.nvfp4_qpn4_prepare_sm70(
             qweight, fp16_scales
         )
-    register_layer_workspace(layer, workspace, family="nvfp4")
+    if workspace is not None:
+        register_layer_workspace(layer, workspace, family="nvfp4")
     _store_state(
         layer,
         packed_weight,
@@ -826,6 +873,7 @@ def prepare_nvfp4_qpn4_linear(
         gated_silu=gated_silu,
         global_scale=global_scale,
         use_scale_code=use_scale_code,
+        qpn4_lazy_dense_workspace=workspace is None,
     )
 
 
@@ -851,3 +899,40 @@ def apply_prepared_fused_silu_and_mul(
     if state is None:
         return None
     return apply_prepared(state, x, None, getattr(layer, "prefix", ""), gated=True)
+
+
+def should_prepare_channel_qpn8_batch_tm(
+    linear_policy,
+    *,
+    platform=None,
+) -> bool:
+    active_platform = current_platform if platform is None else platform
+    batch_prescaled_explicit = bool(
+        linear_policy.batch_prescaled
+        and linear_policy.sources.get("batch_prescaled") != "default"
+    )
+    native_only = bool(
+        use_native_qpn_layouts(allow_large_batches=True)
+        and active_platform.is_device_capability(70)
+        and not batch_prescaled_explicit
+    )
+    return bool(use_batched_gemm_layouts() and not native_only)
+
+
+def attach_channel_qpn8_prefill_workspace(
+    layer: torch.nn.Module,
+    workspace: torch.Tensor,
+) -> None:
+    layer.sm70_fp8_prefill_exact_dense_workspace_ptr = workspace.data_ptr()
+    if getattr(layer, "prefix", ""):
+        from vllm.model_executor.layers.quantization.utils import (
+            sm70_layer_workspaces,
+        )
+
+        if (
+            sm70_layer_workspaces._engine_workspace_registry() is not None
+            or layer.prefix not in sm70_layer_workspaces._layer_workspaces
+        ):
+            sm70_layer_workspaces.register_layer_workspace(
+                layer, workspace, family="fp8"
+            )

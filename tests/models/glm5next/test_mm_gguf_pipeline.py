@@ -68,7 +68,12 @@ def test_processor_resolves_assets_beside_local_gguf(
     assert processor.captured["video_processor"].max_image_tokens == 30000
 
 
-def test_vision_is_owned_by_input_rank_and_gguf_loading_is_complete(monkeypatch):
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_vision_is_owned_by_input_rank_and_gguf_loading_is_complete(
+    monkeypatch, use_v2
+):
+    from vllm.transformers_utils.processors.glm5next import Glm5NextProcessor
+
     assert not torch.cuda.is_initialized()
     group = NS(is_first_rank=True)
     created = []
@@ -88,6 +93,13 @@ def test_vision_is_owned_by_input_rank_and_gguf_loading_is_complete(monkeypatch)
             self.make_empty_intermediate_tensors = lambda **kwargs: None
 
     monkeypatch.setattr(glm, "get_pp_group", lambda: group)
+    monkeypatch.setattr("vllm.distributed.get_pp_group", lambda: group)
+    monkeypatch.setattr(
+        Glm5NextProcessor,
+        "media_processors_from_pretrained",
+        lambda _model: (NS(), NS()),
+    )
+    monkeypatch.setattr(glm, "max_grid_side", lambda _processor: 16)
     monkeypatch.setattr(glm, "Glm5NextVisionTransformer", TinyVision)
     monkeypatch.setattr(glm, "init_vllm_registered_model", TinyLanguage)
     mm = NS(
@@ -102,7 +114,13 @@ def test_vision_is_owned_by_input_rank_and_gguf_loading_is_complete(monkeypatch)
         vision_config=NS(rms_norm_eps=1e-5),
     )
     vconfig = NS(
-        model_config=NS(hf_config=config, multimodal_config=mm, quantization="gguf")
+        use_v2_model_runner=use_v2,
+        model_config=NS(
+            model="local-glm-fixture",
+            hf_config=config,
+            multimodal_config=mm,
+            quantization="gguf",
+        ),
     )
     first = glm.Glm5NextForConditionalGeneration(vllm_config=vconfig)
     assert first._tower_model_names == ["visual"]
@@ -142,8 +160,8 @@ def test_vision_is_owned_by_input_rank_and_gguf_loading_is_complete(monkeypatch)
         "language_model.model.weight"
     }
 
-    # An encoder-only instance still owns the tower; its text modules are skipped.
-    group.is_first_rank = False
+    # A standalone encoder owns the input stage; its text modules are skipped.
+    group.is_first_rank = True
     mm.language_model_only = False
     mm.mm_encoder_only = True
     encoder = glm.Glm5NextForConditionalGeneration(vllm_config=vconfig)

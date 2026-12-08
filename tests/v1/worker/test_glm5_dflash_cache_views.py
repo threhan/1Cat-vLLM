@@ -61,6 +61,7 @@ def _production_groups(monkeypatch, num_spec):
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=512, disable_hybrid_kv_cache_manager=False
         ),
+        num_speculative_tokens=num_spec,
         speculative_config=(
             SimpleNamespace(use_dflash=lambda: True, num_speculative_tokens=num_spec)
             if num_spec
@@ -74,6 +75,7 @@ def _production_groups(monkeypatch, num_spec):
         torch.float16, "auto"
     )
     block = 4608 if num_spec else 4352
+    cfg.cache_config.block_size = block
     state = MambaSpec(
         shapes=((q[0], q[1] + k[1] + v[1]), recurrent),
         dtypes=(conv_dtype, recurrent_dtype),
@@ -104,7 +106,10 @@ def _production_groups(monkeypatch, num_spec):
                 specs[prefix + ".indexer.tail_cache"] = (
                     Glm5NextTailCache.get_kv_cache_spec(
                         SimpleNamespace(
-                            _index_kpool=4, head_dim=128, dtype=torch.float16
+                            _index_kpool=4,
+                            head_dim=128,
+                            dtype=torch.float16,
+                            cache_config=cfg.cache_config,
                         ),
                         cfg,
                     )
@@ -181,8 +186,8 @@ def test_real_pp7_pool_views_preserve_pages_and_shared_ownership(
         name = group.layer_names[0]
         spec = group.kv_cache_spec
         if isinstance(spec, KpoolTailSpec):
-            assert spec.block_size == (12 if num_spec else 4)
-            assert spec.real_page_size_bytes == (6144 if num_spec else 2048)
+            assert spec.block_size == (16 if num_spec else 4)
+            assert spec.real_page_size_bytes == (8192 if num_spec else 2048)
             assert spec.real_page_size_bytes < spec.page_size_bytes
         backing = raw[name]
         backing.zero_()

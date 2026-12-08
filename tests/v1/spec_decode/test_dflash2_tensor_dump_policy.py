@@ -99,7 +99,8 @@ def test_dflash2_proposal_captures_current_tensors(monkeypatch, enabled):
     )
 
     def sample_path(candidate_ids, scores, num_reqs):
-        speculator._selector_tokens[:num_reqs].copy_(candidate_ids[..., 0])
+        # The full-width contiguous selector writes directly into draft_tokens.
+        speculator.draft_tokens[:num_reqs].copy_(candidate_ids[..., 0])
 
     monkeypatch.setattr(speculator, "_sample_path", sample_path)
     # Exercise the actual proposal copy path with deterministic CPU model output.

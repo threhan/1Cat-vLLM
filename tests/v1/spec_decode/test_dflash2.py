@@ -14,12 +14,10 @@ import vllm.model_executor.layers.logits_processor as logits_processor_module
 import vllm.model_executor.models.qwen3_dflash as dflash_model
 import vllm.model_executor.models.qwen3_dflash2 as dflash2_model
 import vllm.model_executor.models.shared_weights as shared_weights
-import vllm.v1.attention.backends.flash_attn_v100 as flash_v100
 import vllm.v1.worker.gpu.attn_utils as attn_utils
 import vllm.v1.worker.gpu.spec_decode.dflash.speculator as dflash_speculator
 import vllm.v1.worker.gpu.spec_decode.dflash.utils as dflash_utils
 from tests.config.runtime_policy_utils import make_policy_defaults
-from tools.sm70.flash_v100_trace import Recorder, cpu_cuda, install_ops
 from vllm import envs
 from vllm.config import SchedulerConfig
 from vllm.config.diagnostic_dump import TensorDumpConfig
@@ -63,9 +61,11 @@ from vllm.model_executor.models.qwen3_dflash import (
     _dflash_layer_causal,
 )
 from vllm.model_executor.models.qwen3_dflash2 import (
+    CandidateSelector,
     DFlash2Qwen3ForCausalLM,
     DFlash2Qwen3Model,
     _grouped_conv,
+    _lookup_sharded_rows,
     _score_edges,
 )
 from vllm.v1.attention.backend import AttentionType
@@ -784,6 +784,14 @@ def test_dflash_loader_preserves_draft_rope_layout(monkeypatch, draft_style):
         speculative_config=speculative_config,
         attention_config=SimpleNamespace(use_non_causal=False, backend=None),
         cache_config=SimpleNamespace(cache_dtype="auto"),
+        offload_config=SimpleNamespace(),
+        kernel_config=SimpleNamespace(),
+        compilation_config=SimpleNamespace(
+            cache_dir="",
+            local_cache_dir="",
+            traced_files=set(),
+            runtime=SimpleNamespace(),
+        ),
     )
     draft_model = SimpleNamespace(
         model=SimpleNamespace(embed_tokens=None),
@@ -924,13 +932,14 @@ def test_sm70_layered_context_k_norm_uses_each_weight_row():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize(("input_size", "output_size"), [(25600, 5120), (20480, 4096)])
 def test_sm70_tp4_shards_only_compatible_dflash2_context_projection(
-    monkeypatch, input_size, output_size
+    monkeypatch, tp_size, input_size, output_size
 ):
     model = _bare_dflash2_model()
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
         model_config=SimpleNamespace(dtype=torch.float16),
     )
     created = {}
@@ -970,7 +979,8 @@ def test_sm70_tp4_shards_only_compatible_dflash2_context_projection(
     ("enabled", "tp_size", "input_size", "output_size"),
     [
         (False, 4, 25600, 5120),
-        (True, 2, 25600, 5120),
+        (True, 1, 25600, 5120),
+        (True, 3, 25600, 5120),
         (True, 4, 5120, 5120),
         (True, 4, 25600, 4096),
     ],
@@ -1069,6 +1079,145 @@ def test_selector_edges_match_sequential_reference():
         )
 
     torch.testing.assert_close(actual, expected)
+
+
+def _shards(table: torch.Tensor, tp: int) -> tuple[list[torch.Tensor], int]:
+    rows = -(-table.shape[0] // tp)
+    shards = []
+    for rank in range(tp):
+        shard = torch.zeros(rows, table.shape[1], dtype=table.dtype)
+        part = table[rank * rows : (rank + 1) * rows]
+        shard[: part.shape[0]] = part
+        shards.append(shard)
+    return shards, rows
+
+
+def _assert_nonzero_bits_and_zero_values(actual, expected):
+    # Adding +0 from non-owners can clear the sign of an owner's -0.
+    integer_dtype = {torch.float16: torch.int16, torch.float32: torch.int32}[
+        expected.dtype
+    ]
+    nonzero = expected != 0
+    assert torch.equal(
+        actual[nonzero].view(integer_dtype), expected[nonzero].view(integer_dtype)
+    )
+    assert torch.equal(actual[~nonzero], expected[~nonzero])
+
+
+@pytest.mark.parametrize("vocab", [3, 17, 20, 248320])
+def test_sharded_codebook_lookup_preserves_nonzero_bits(vocab):
+    # Four ranks, each with a contiguous slice; the last slice is padded.
+    torch.manual_seed(2)
+    table = torch.randn(vocab, 8).to(torch.float16)
+    ids = torch.cat(
+        (torch.tensor([0, vocab - 1]), torch.randint(vocab, (2, 7, 16)).flatten())
+    ).view(-1, 2)
+    shards, rows = _shards(table, 4)
+    partial = [
+        _lookup_sharded_rows(shard, ids, rank * rows, reduce=lambda x: x)
+        for rank, shard in enumerate(shards)
+    ]
+    total = partial[0]
+    for rows_from_rank in partial[1:]:
+        total = total + rows_from_rank
+    _assert_nonzero_bits_and_zero_values(total, table[ids])
+    # Every row has exactly one owner.
+    owners = sum((p != 0).any(-1).to(torch.int64) for p in partial)
+    assert int(owners.max()) <= 1
+
+
+def test_sharded_codebook_scores_preserve_nonzero_bits():
+    torch.manual_seed(3)
+    batch, steps, top_k, rank, vocab = 8, 7, 16, 32, 101
+    predecessors = torch.randn(vocab, rank).to(torch.float16)
+    successors = torch.randn(vocab, rank).to(torch.float16)
+    candidate_ids = torch.randint(vocab, (batch, steps, top_k))
+    unary = torch.randn(batch, steps, top_k)
+    hidden = torch.randn(batch, steps, rank).to(torch.float16)
+    anchors = torch.randint(vocab, (batch,))
+    expected = _score_edges(
+        predecessors, successors, candidate_ids, unary, hidden, anchors, top_k
+    )
+    shard_tables = {
+        id(predecessors): _shards(predecessors, 4)[0],
+        id(successors): _shards(successors, 4)[0],
+    }
+    rows = -(-vocab // 4)
+
+    def lookup(table, ids):
+        total = None
+        for rank_index, shard in enumerate(shard_tables[id(table)]):
+            part = _lookup_sharded_rows(
+                shard, ids, rank_index * rows, reduce=lambda x: x
+            )
+            total = part if total is None else total + part
+        return total
+
+    actual = _score_edges(
+        predecessors,
+        successors,
+        candidate_ids,
+        unary,
+        hidden,
+        anchors,
+        top_k,
+        vocab,
+        lookup,
+    )
+    _assert_nonzero_bits_and_zero_values(actual, expected)
+
+
+@pytest.mark.parametrize("vocab,tp", [(3, 4), (17, 4), (20, 4)])
+def test_sharded_codebook_loader_takes_its_rows(vocab, tp):
+    loaded = torch.arange(vocab * 3, dtype=torch.float32).view(vocab, 3)
+    rows = -(-vocab // tp)
+    for rank in range(tp):
+        start = rank * rows
+        owner = SimpleNamespace(vocab_size=vocab, vocab_start=start, rows_per_rank=rows)
+        param = torch.nn.Parameter(torch.full((rows, 3), -1.0), requires_grad=False)
+        CandidateSelector._load_rows(owner, param, loaded)
+        expected = torch.zeros(rows, 3)
+        part = loaded[start : start + rows]
+        expected[: part.shape[0]] = part
+        assert torch.equal(param.data.view(torch.int32), expected.view(torch.int32)), (
+            rank
+        )
+
+
+@pytest.mark.parametrize("shape", [(16, 3), (18, 3), (17, 1), (17,), (17, 3, 1)])
+def test_sharded_codebook_loader_rejects_invalid_full_shape_before_writing(shape):
+    owner = SimpleNamespace(vocab_size=17, vocab_start=15, rows_per_rank=5)
+    param = torch.nn.Parameter(torch.full((5, 3), -1.0), requires_grad=False)
+    before = param.detach().clone()
+    with pytest.raises(ValueError, match=r"Expected full codebook shape.*17, 3.*got"):
+        CandidateSelector._load_rows(owner, param, torch.ones(shape))
+    assert torch.equal(param, before)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_sharded_lookup_preserves_nonzero_bits_but_can_clear_negative_zero(dtype):
+    table = torch.tensor([[1.0, -0.0], [-0.0, -2.0], [3.0, -0.0]], dtype=dtype)
+    ids = torch.arange(3)
+    shards, rows = _shards(table, 4)
+    partial = [
+        _lookup_sharded_rows(shard, ids, rank * rows, reduce=lambda x: x)
+        for rank, shard in enumerate(shards)
+    ]
+    actual = sum(partial[1:], partial[0])
+    _assert_nonzero_bits_and_zero_values(actual, table)
+    negative_zero = (table == 0) & torch.signbit(table)
+    assert negative_zero.any()
+    assert not torch.signbit(actual[negative_zero]).any()
+
+
+def test_sharded_selector_codebook_is_off_and_out_of_the_compile_key_by_default():
+    from vllm.config.sm70_dflash2 import Sm70DFlash2Config
+
+    policy = Sm70DFlash2Config()
+    assert policy.sharded_selector_codebook is False
+    assert "sharded_selector_codebook" not in policy.graph_options()
+    policy = Sm70DFlash2Config(sharded_selector_codebook=True)
+    assert policy.graph_options()["sharded_selector_codebook"] is True
 
 
 def _stub_base(monkeypatch: pytest.MonkeyPatch, draft_logits):
@@ -1193,6 +1342,7 @@ def _sparse_sampling_contract_fixture(num_reqs: int = 1):
     )
     sampler = SimpleNamespace(
         sampling_states=sampling_states,
+        thinking_budget=SimpleNamespace(has_requests=lambda _idx: False),
         penalties_state=SimpleNamespace(use_penalty=np.zeros(num_reqs, dtype=np.bool_)),
         logit_bias_state=SimpleNamespace(
             use_logit_bias=np.zeros(num_reqs, dtype=np.bool_)
@@ -1520,6 +1670,7 @@ def test_fused_gdn_verify_config_uses_selector_engine_contract(
 def test_only_mrv2_dflash_skips_eagle_prefix_block_drop(method, expected):
     config = SimpleNamespace(
         method=method,
+        disable_eagle_block_drop=False,
         use_eagle=lambda: True,
         use_dflash=lambda: method == "dflash",
     )
@@ -1876,38 +2027,55 @@ def test_selector_tail_split_is_sm70_only(monkeypatch, capability, num_steps, ex
     assert _requires_sm70_tail(torch.device("cuda:0"), num_steps) is expected
 
 
-@pytest.fixture
-def cpu_flash_v100_impl(monkeypatch):
-    # Initialize the real policy, validation, and executor interfaces. Only
-    # native operators and CUDA services are replaced by CPU test adapters.
-    with cpu_cuda(monkeypatch, False):
-        install_ops(monkeypatch, Recorder(), flash_v100, {})
-        yield FlashAttnV100Impl(
-            num_heads=1,
-            head_size=128,
+def test_noncausal_draft_cannot_enter_flash_v100_small_query_fast_path():
+    from typing import cast
+
+    from vllm.v1.attention.backends.flash_v100.config import V100AttnConfig
+    from vllm.v1.attention.backends.flash_v100.spec.verifier import (
+        VerificationConfig,
+        VerificationExecutor,
+        VerificationOps,
+    )
+
+    executor = VerificationExecutor(
+        VerificationConfig(
+            policy=cast(
+                V100AttnConfig,
+                SimpleNamespace(
+                    use_flash_v100_decode=True,
+                    smallq_decode_max_query_len=8,
+                    smallq_decode_max_model_len=4096,
+                ),
+            ),
             scale=1.0,
-            num_kv_heads=1,
-            alibi_slopes=None,
-            sliding_window=None,
             kv_cache_dtype="auto",
-        )
-
-
-def test_noncausal_draft_cannot_enter_flash_v100_small_query_fast_path(
-    cpu_flash_v100_impl,
-):
-    impl = cpu_flash_v100_impl
-    impl.use_flash_v100_decode = True
-    impl.smallq_decode_max_query_len = 8
-    impl.smallq_decode_max_model_len = 4096
+            alibi_slopes=None,
+            logits_soft_cap=0.0,
+            grouped_enabled=False,
+            grouped_batch_enabled=False,
+            grouped_max_query=0,
+            grouped_request_major_abi=0,
+            grouped_min_model_len=0,
+        ),
+        VerificationOps(
+            grouped=None,
+            fp16_grouped=None,
+            e4m3_grouped=None,
+            xqa=None,
+            window_size=None,
+            layer_info=None,
+            xqa_codec=None,
+            decode=None,
+        ),
+    )
     metadata = SimpleNamespace(
         causal=False,
         query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
         max_model_len=128,
     )
-    assert not FlashAttnV100Impl._small_query_decode_enabled(impl, metadata)
+    assert not executor.small_query_enabled(metadata)
     metadata.causal = True
-    assert FlashAttnV100Impl._small_query_decode_enabled(impl, metadata)
+    assert executor.small_query_enabled(metadata)
 
 
 def test_dflash_attention_builders_receive_the_draft_model_config(monkeypatch):
@@ -1933,6 +2101,14 @@ def test_dflash_attention_builders_receive_the_draft_model_config(monkeypatch):
             attention_config=attention_config,
             parallel_config=target_parallel_config,
             scheduler_config=scheduler_config,
+            offload_config=SimpleNamespace(),
+            kernel_config=SimpleNamespace(),
+            compilation_config=SimpleNamespace(
+                cache_dir="",
+                local_cache_dir="",
+                traced_files=set(),
+                runtime=SimpleNamespace(),
+            ),
         ),
         speculative_config=SimpleNamespace(draft_parallel_config=draft_parallel_config),
         draft_model_config=draft_model_config,
@@ -2032,6 +2208,7 @@ def test_dflash_intermediate_prefill_materializes_context_without_query(monkeypa
         input_block_tables=[torch.zeros(1, 8, dtype=torch.int32)],
         kernel_block_sizes=[1],
         blocks_per_kv_block=[1],
+        _dcp_sharded=[False],
         cp_rank=0,
         cp_size=1,
         cp_interleave=1,
@@ -2077,18 +2254,33 @@ def test_dflash_intermediate_prefill_materializes_context_without_query(monkeypa
     assert output.tolist() == [[-1] * 7]
 
 
-def test_noncausal_dflash_capture_binds_paged_prefix_attention(
-    monkeypatch, cpu_flash_v100_impl
-):
-    monkeypatch.setattr(flash_v100, "_is_cuda_graph_capturing", lambda _query: True)
-    output = torch.empty(8, 1, 128)
+def test_noncausal_dflash_capture_binds_paged_prefix_attention():
+    from typing import cast
+
+    from vllm.v1.attention.backends.flash_v100.config import V100AttnConfig
+    from vllm.v1.attention.backends.flash_v100.prefill import (
+        PrefillDriverOps,
+        PrefillExecutor,
+    )
+    from vllm.v1.attention.backends.flash_v100.prefill_candidates import PrefillConfig
+    from vllm.v1.attention.backends.flash_v100.spec import attention as feature
+
+    output = torch.empty(8, 1, 1)
     paged_prefix = Mock(return_value=output)
-    impl = cpu_flash_v100_impl
-    impl.use_triton_prefill = False
-    impl.use_decode_scalar_paged = True
-    impl.use_decode_paged_prefill = False
-    impl.use_flash_v100_prefill_paged = True
-    monkeypatch.setattr(impl, "_flash_v100_prefill_with_prefix", paged_prefix)
+    executor = PrefillExecutor(
+        PrefillConfig(
+            policy=cast(V100AttnConfig, SimpleNamespace(use_triton_prefill=False)),
+            scale=1.0,
+            kv_cache_dtype="auto",
+        ),
+        PrefillDriverOps(
+            capture_prefix_kind=feature.capture_prefix_kind,
+            record_capture_prefix=feature.record_capture_prefix,
+            small_query_enabled=lambda _metadata: False,
+        ),
+        workspace=None,
+        overrides={"_flash_v100_prefill_with_prefix": paged_prefix},
+    )
     metadata = SimpleNamespace(
         max_query_len=8,
         max_seq_len=1024,
@@ -2111,8 +2303,7 @@ def test_noncausal_dflash_capture_binds_paged_prefix_attention(
         dflash_rope_is_neox_style=True,
     )
 
-    result = FlashAttnV100Impl.forward(
-        impl,
+    result = executor.forward(
         layer,
         query,
         query,
@@ -2120,6 +2311,10 @@ def test_noncausal_dflash_capture_binds_paged_prefix_attention(
         torch.empty(1),
         metadata,
         output,
+        output_scale=None,
+        output_block_scale=None,
+        is_capturing=True,
+        layer_name="draft",
     )
 
     assert result is output

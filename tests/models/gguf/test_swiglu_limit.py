@@ -33,13 +33,15 @@ def fixture(kind, limit, monkeypatch):
     method = cls.__new__(cls)
     method.num_experts = method.hidden_size = method.intermediate_size = 2
     if kind == "native":
+        method.is_v41 = False
         method.expert_trace_tokens = 0
         method.expert_cache = None
         method.dp4a_admitted = limit is not None
         method.weight_types = dict.fromkeys(("w1", "w3", "w2"), 1)
         method.input_padding = {}
         method.projection_capabilities = dict.fromkeys(
-            ("w1", "w3", "w2"), SimpleNamespace(operator="test_clamp_projection")
+            ("w1", "w3", "w2"),
+            SimpleNamespace(operator="test_clamp_projection", graph_safe=False),
         )
 
         def projection(rows, weights, expert_ids, quant_type, n, top_k, tokens):

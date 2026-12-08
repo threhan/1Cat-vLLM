@@ -676,7 +676,7 @@ def test_fp8_prefill_bridge_growth_releases_previous_workspace(monkeypatch):
 
     cache: dict = {}
     monkeypatch.setattr(flash_v100, "_fp8_prefill_bridge_workspaces", cache)
-    monkeypatch.setattr(flash_v100, "_FP8_PREFILL_BRIDGE_PAGE_SIZE", 4)
+    monkeypatch.setattr(flash_v100, "FP8_PREFILL_BRIDGE_PAGE_SIZE", 4)
     key_cache = torch.empty((8, 4, 1, 2), dtype=torch.uint8)
 
     assert flash_v100._get_fp8_prefill_bridge_workspace(key_cache, 2) is not None
@@ -1965,8 +1965,17 @@ def test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded():
         15,
         18,
         20,
+        64,
+        96,
+        128,
+        160,
+        192,
+        256,
     ]
-    assert _sm70_speculative_cudagraph_capture_sizes(256, 5)[-1] == 160
+    # Verifier shapes stop at 32 requests; larger sizes are the mixed-step set.
+    assert _sm70_speculative_cudagraph_capture_sizes(256, 5)[-1] == 256
+    assert 32 * 5 in _sm70_speculative_cudagraph_capture_sizes(256, 5)
+    assert 64 * 5 not in _sm70_speculative_cudagraph_capture_sizes(256, 5)
     for concurrency in (2, 4, 8, 16, 32):
         assert concurrency * 8 in _sm70_speculative_cudagraph_capture_sizes(32, 8)
 
@@ -2810,6 +2819,7 @@ def test_flash_v100_fp8_prefill_bridge_prefers_logical_dense_exact(monkeypatch):
     impl = object.__new__(FlashAttnV100Impl)
     impl.kv_cache_dtype = "fp8_e5m2"
     impl.scale = 256**-0.5
+    impl.fp8_bridge_head_groups = 1
     bridge_calls = []
     exact_calls = []
 
@@ -2831,7 +2841,7 @@ def test_flash_v100_fp8_prefill_bridge_prefers_logical_dense_exact(monkeypatch):
     monkeypatch.setattr(
         mod,
         "_get_fp8_prefill_bridge_workspace",
-        lambda key_cache, required_blocks: (
+        lambda key_cache, required_blocks, max_blocks=None: (
             key_workspace,
             value_workspace,
             output_block_table,

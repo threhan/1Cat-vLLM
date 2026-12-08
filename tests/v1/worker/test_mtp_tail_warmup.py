@@ -264,6 +264,24 @@ def test_reject_unbounded_or_non_spec_plan(helpers, spec_steps):
         helpers["_mtp_tail_warmup_profiles"](8, spec_steps)
 
 
+def test_tail_warmup_respects_separate_state_pool(helpers, monkeypatch):
+    configure_cpu(monkeypatch)
+    runner = make_runner(num_blocks=40)
+    runner.kv_cache_config.device_state_blocks = 7
+    runner.kv_cache_config.device_state_group_ids = (0,)
+    runner.kv_cache_config.needs_kv_cache_zeroing = True
+    harness = FeedbackHarness(4, 40)
+    helpers["_warmup_mtp_tail_shapes"](runner, harness.execute, harness.sample)
+    assert max(map(len, harness.decode_shapes)) == 3
+    for output in harness.executions:
+        for request in output.scheduled_new_reqs:
+            assert all(0 < b < 7 for b in request.block_ids[0])
+            assert all(7 <= b < 40 for b in request.block_ids[1])
+        if output.finished_req_ids:
+            assert output.new_block_ids_to_zero
+            assert all(0 < b < 40 for b in output.new_block_ids_to_zero)
+
+
 def test_forward_failure_propagates_without_new_collective(helpers, monkeypatch):
     configure_cpu(monkeypatch)
     runner = make_runner()
@@ -314,6 +332,7 @@ def test_outer_connector_restored_when_tail_warmup_fails(helpers):
     )
     warmup.decorator_list = []
     helpers["_kernel_prefill_warmup_token_counts"] = lambda runner, length: ()
+    helpers["_warmup_cycle"] = Mock()
     helpers["_warmup_mtp_tail_shapes"] = Mock(
         side_effect=RuntimeError("injected tail warmup failure")
     )

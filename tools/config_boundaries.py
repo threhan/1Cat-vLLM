@@ -14,10 +14,12 @@ DYNAMIC_DOMAINS = {
         "ChatCompletionRequest._resolve_effort_budget",
     ): (
         "api_request_admission",
-        "VLLM_REASONING_EFFORT_POLICY only; validated cached deployment policy "
-        "resolves into request-local SamplingParams before engine submission. "
-        "tests/entrypoints/openai/test_reasoning_budget.py covers isolation, "
-        "explicit overrides, off, template mapping, and disabled-policy behavior.",
+        (
+            "VLLM_REASONING_EFFORT_POLICY only; validated cached deployment policy "
+            "resolves into request-local SamplingParams before engine submission. "
+            "tests/entrypoints/openai/test_reasoning_budget.py covers isolation, "
+            "explicit overrides, off, template mapping, and disabled-policy behavior."
+        ),
     ),
     ("vllm/config/diagnostic_dump.py", "TensorDumpConfig.resolve"): (
         "initialization",
@@ -289,10 +291,12 @@ def dynamic_domain(site):
 PARAMETER_BOUNDARIES = {
     "VLLM_REASONING_EFFORT_POLICY": (
         "api_request_admission",
-        "Opt-in API transport policy, resolved during Pydantic request validation "
-        "before VllmConfig is available. Parsed as ReasoningBudgetPolicy; only "
-        "the resulting token cap reaches GPU sampling, with no engine-loop "
-        "environment reads. Protocol tests cover the retained boundary.",
+        (
+            "Opt-in API transport policy, resolved during Pydantic request validation "
+            "before VllmConfig is available. Parsed as ReasoningBudgetPolicy; only "
+            "the resulting token cap reaches GPU sampling, with no engine-loop "
+            "environment reads. Protocol tests cover the retained boundary."
+        ),
     ),
     "VLLM_SM70_DFLASH2_DIRECT_ATTENTION_OUTPUT": (
         "registered_dormant",
@@ -473,7 +477,10 @@ COMPATIBILITY_CONSUMERS = {
     "vllm/sm70_decode_trace.py": {"sm70_decode_event_trace_enabled", "_should_log"},
     "csrc/attention/sm70_79t/register.cpp": {"policy_value"},
     "flash-attention-v100/include/flash_v100_policy.h": {"value"},
-    "csrc/sm70_turbomind/ops/awq_sm70_gemm.cu": {"glm_mhc_pre_threads"},
+    "csrc/sm70_turbomind/ops/awq_sm70_gemm.cu": {
+        "glm_mhc_pre_threads",
+        "mxfp4_moe_dense_stage_sm70_out",
+    },
 }
 
 CONFIG_INITIALIZERS = {
@@ -599,4 +606,55 @@ COMPATIBILITY_CONSUMERS["csrc/quantization/marlin/sm70_marlin_common.cuh"] = {
 }
 COMPATIBILITY_CONSUMERS["csrc/moe/marlin_moe_wna16/sm70_marlin_gemm.cuh"] = {
     "sm70_marlin_moe_auto_env_is_set",
+}
+
+# DS-V4.1 shared expert lane: prefetch/DMA constants read once when the lane
+# thread is constructed (csrc/gguf_shared_expert_lane.h, VLLM_V41_* registry).
+DYNAMIC_DOMAINS[("csrc/gguf_shared_expert_lane.h", "env_number")] = (
+    "initialization",
+    "VLLM_V41_PREFETCH*, VLLM_V41_DMA_* and VLLM_V41_BG_INFLIGHT lane constants",
+)
+# DS-V4.1 DSpark draft (M5 x top-3): the MXFP4 module sets the process default
+# before the native op reads it once on first use. Typed Sm70MxFp4MoEConfig
+# ownership is a follow-up.
+PARAMETER_BOUNDARIES["VLLM_SM70_MXFP4_GROUPED_ANY"] = (
+    "standalone_compatibility",
+    (
+        "Process default set by mxfp4_sm70_moe; static native read in "
+        "mxfp4_moe_dense_stage_sm70_out. One grouped launch for small "
+        "one-row-per-route batches; no algorithm or numerics change."
+    ),
+)
+COMPATIBILITY_CONSUMERS["vllm/model_executor/layers/quantization/mxfp4_sm70_moe.py"] = {
+    ""
+}
+PARAMETER_BOUNDARIES.update(
+    {
+        "VLLM_SM70_27B_FAST_PREFILL": (
+            "process_library_loading",
+            (
+                "Eager extension load guard in _sm70_27b_prefill_ops; disables "
+                "custom SM70 27B dense prefill kernels before op registration."
+            ),
+        ),
+        "VLLM_SM70_27B_PREFETCH_DEQUANT": (
+            "standalone_compatibility",
+            (
+                "Side-stream NVFP4/FP8 weight dequantization overlap toggle in "
+                "_sm70_27b_prefill_ops; no numerics change."
+            ),
+        ),
+        "VLLM_SM70_27B_DISABLE_P2P_NORM": (
+            "standalone_compatibility",
+            (
+                "Debug/rollback switch in Sm7027BPeerRuntime.try_create to force "
+                "standard communicator fallback even on NVLink mesh hosts."
+            ),
+        ),
+    }
+)
+COMPATIBILITY_CONSUMERS["vllm/_sm70_27b_prefill_ops.py"] = {
+    "_init_sm70_27b_prefill_ops",
+    "_prefetch_dequant_enabled",
+    "Sm7027BPeerRuntime.try_create",
 }

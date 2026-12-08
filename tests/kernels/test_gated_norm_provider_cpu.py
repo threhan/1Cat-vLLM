@@ -68,6 +68,7 @@ def test_provider_preserves_caller_fallback(method, case, admitted, monkeypatch)
     provider = {
         "torch": torch,
         "_sm70_gated_norm_device_supported": lambda _: case != "other_arch",
+        "_sm70_gated_norm_native_max_rows": lambda: 192,
         "_sm70_gated_norm_shape_supported": lambda *args: case != "unsupported_shape",
         "_PP7_EXACT_NORM_AVAILABLE": case
         not in ("missing_library", "old_bound_missing_library"),

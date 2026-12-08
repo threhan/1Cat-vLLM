@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.model_executor.kernels.norm import sm70 as provider
 from vllm.model_executor.layers.layernorm import (
     RMSNormGated,
     _sm70_gated_norm_shape_supported,
@@ -12,12 +13,15 @@ from vllm.platforms import current_platform
 
 
 @pytest.mark.parametrize(
-    "rows", [0, 1, 12, 60, 120, 192, 193, 240, 480, 720, 1920, 3072, 3073]
+    "rows",
+    [0, 1, 12, 60, 120, 192, 193, 240, 480, 768, 769, 960, 1536, 1537, 3072, 3073],
 )
-def test_shape_admission(rows):
+@pytest.mark.parametrize("capacity", [192, 768, 1536, 3072])
+def test_shape_admission(monkeypatch, rows, capacity):
+    monkeypatch.setattr(provider, "_sm70_gated_norm_max_rows", lambda: capacity)
     x = torch.empty(rows, 128, dtype=torch.float16)
     w = torch.empty(128, dtype=torch.float16)
-    assert _sm70_gated_norm_shape_supported(x, x, w) == (1 <= rows <= 3072)
+    assert _sm70_gated_norm_shape_supported(x, x, w) == (1 <= rows <= capacity)
     assert not _sm70_gated_norm_shape_supported(x, None, w)
     assert not _sm70_gated_norm_shape_supported(x.float(), x, w)
     assert not _sm70_gated_norm_shape_supported(x[:, :127], x[:, :127], w[:127])
@@ -46,7 +50,7 @@ def assert_bits(actual, expected):
 
 
 @pytest.mark.parametrize(
-    "rows", [1, 12, 24, 48, 60, 96, 120, 192, 240, 480, 768, 960, 1920, 3072]
+    "rows", [1, 12, 24, 48, 60, 96, 120, 192, 240, 480, 768, 960, 1536, 1920, 3072]
 )
 @pytest.mark.parametrize("activation", ["sigmoid", "silu"])
 def test_changed_graph_inputs_and_canaries(

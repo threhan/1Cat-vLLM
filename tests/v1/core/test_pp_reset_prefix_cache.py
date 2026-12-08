@@ -208,10 +208,14 @@ def test_reset_discards_multiple_in_flight_frames(monkeypatch, local_model, spec
     assert len(first.num_scheduled_tokens) == len(second.num_scheduled_tokens) == 3
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
     current = scheduler.schedule()
+    # V1 has no V2 worker generation-invalidation packet. Preserve upstream's
+    # drain-before-resume rule while discarding all stale frames by identity.
+    assert not current.num_scheduled_tokens
     before = state(requests)
     scheduler.update_from_output(first, result(first, [201]))
     scheduler.update_from_output(second, result(second, [202]))
     assert state(requests) == before
+    current = scheduler.schedule()
     scheduler.update_from_output(current, result(current, [301]))
     assert all(list(request.output_token_ids) == [101, 301] for request in requests)
     assert all(request.num_in_flight_tokens == 0 for request in requests)
