@@ -13,6 +13,7 @@ from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MarlinNvFp4LinearKernel,
+    NvFp4LinearKernel,
     NvFp4LinearLayerConfig,
     Qpn2NvFp4LinearKernel,
     init_fp8_linear_kernel,
@@ -1144,6 +1145,9 @@ def _explicit_nvfp4_emulation_requested() -> bool:
 
 
 class _ModelOptNvFp4LinearMethodBase(LinearMethodBase):
+    quant_config: "ModelOptNvFp4Config"
+    kernel: NvFp4LinearKernel | None
+
     def _try_prepare_weight_only(self, layer: torch.nn.Module) -> bool:
         """Prepare Volta/Turing weight-only NVFP4 using the checkpoint scale.
 
@@ -1152,7 +1156,9 @@ class _ModelOptNvFp4LinearMethodBase(LinearMethodBase):
         ``block * global``. Do not infer convention from scale magnitude.
         """
         if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
-            kernel = try_prepare_sm70_qpn2_linear(layer, self.quant_config.group_size)
+            kernel: NvFp4LinearKernel | None = try_prepare_sm70_qpn2_linear(
+                layer, self.quant_config.group_size
+            )
             if kernel is not None:
                 self.kernel = kernel
                 return True
@@ -1513,12 +1519,11 @@ class ModelOptNvFp4W4A16LinearMethod(_ModelOptNvFp4LinearMethodBase):
         # backend == "marlin"; we don't set that since we pin the kernel
         # below, but we keep the attribute for shape parity.
         self.marlin_input_dtype = None
-        # Direct-instantiate the Marlin NVFP4 adapter rather than going through
-        # init_nvfp4_linear_kernel(): the latter's priority list returns a
-        # cutlass W4A4 kernel as first-pick on this hardware, which would
-        # silently try to quantize activations (we have no input_scale). For
-        # W4A16 there is exactly one valid kernel, so we pin it.
-        self.kernel = MarlinNvFp4LinearKernel(NvFp4LinearLayerConfig())
+        # Resolve the provider after loading, when the weight device is known.
+        # Constructing Marlin here rejects Volta before its weight-only path
+        # can run. Keep the W4A16 fallback pinned to Marlin below; the generic
+        # selector may choose W4A4 and would quantize activations.
+        self.kernel = None
 
     def create_weights(
         self,
@@ -1622,6 +1627,7 @@ class ModelOptNvFp4W4A16LinearMethod(_ModelOptNvFp4LinearMethodBase):
         if self._try_prepare_weight_only(layer):
             return
 
+        self.kernel = MarlinNvFp4LinearKernel(NvFp4LinearLayerConfig())
         self.kernel.process_weights_after_loading(layer)
 
 

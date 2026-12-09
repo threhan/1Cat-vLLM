@@ -11,6 +11,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     get_marlin_input_dtype,
     marlin_make_workspace_new,
     marlin_permute_bias,
+    marlin_permute_scales,
     marlin_quant_input,
     should_use_atomic_add_reduce,
     sm70_marlin_logical_scales,
@@ -21,6 +22,19 @@ from vllm.scalar_type import scalar_types
 FP4_MARLIN_SUPPORTED_GROUP_SIZES = [16]
 
 logger = init_logger(__name__)
+
+
+def _permute_fp4_scales_for_device(
+    s: torch.Tensor, size_k: int, size_n: int, group_size: int, is_a_8bit: bool = False
+) -> torch.Tensor:
+    # Repacking dispatches on the weight tensor's device. Match its scale layout
+    # instead of applying Volta's logical order to every rank in a mixed engine.
+    permute = (
+        sm70_marlin_logical_scales
+        if s.is_cuda and torch.cuda.get_device_capability(s.device) == (7, 0)
+        else marlin_permute_scales
+    )
+    return permute(s, size_k, size_n, group_size, is_a_8bit)
 
 
 def is_fp4_marlin_supported():
@@ -251,7 +265,7 @@ def prepare_fp4_layer_for_marlin(
         weight_scale = weight_scale.view(torch.float8_e8m0fnu)
 
     weight_scale = weight_scale.to(param_dtype)
-    weight_scale = sm70_marlin_logical_scales(
+    weight_scale = _permute_fp4_scales_for_device(
         s=weight_scale,
         size_k=part_size_k,
         size_n=part_size_n,
@@ -434,7 +448,7 @@ def prepare_nvfp4_moe_layer_for_marlin(
 
         for i in range(E):
             scale = scales[i].T
-            marlin_scales = sm70_marlin_logical_scales(
+            marlin_scales = _permute_fp4_scales_for_device(
                 s=scale,
                 size_k=size_k,
                 size_n=size_n,
@@ -554,7 +568,7 @@ def prepare_moe_fp4_layer_for_marlin(
         for i in range(e):
             scale = scales[i].T
 
-            marlin_scales = sm70_marlin_logical_scales(
+            marlin_scales = _permute_fp4_scales_for_device(
                 s=scale,
                 size_k=size_k,
                 size_n=size_n,
@@ -684,7 +698,7 @@ def prepare_moe_mxfp4_layer_for_marlin(
 
         for i in range(e):
             scale = scales[i].T
-            marlin_scales = sm70_marlin_logical_scales(
+            marlin_scales = _permute_fp4_scales_for_device(
                 s=scale,
                 size_k=size_k,
                 size_n=size_n,
@@ -758,7 +772,7 @@ def rand_marlin_weight_nvfp4_like(weight, group_size, input_dtype=None):
         is_a_8bit=is_a_8bit,
     )
 
-    marlin_scales = sm70_marlin_logical_scales(
+    marlin_scales = _permute_fp4_scales_for_device(
         s=scales.T.to(weight.dtype),
         size_k=size_k,
         size_n=size_n,
@@ -821,7 +835,7 @@ def rand_marlin_weight_mxfp4_like(weight, group_size, input_dtype=None):
         is_a_8bit=is_a_8bit,
     )
 
-    marlin_scales = sm70_marlin_logical_scales(
+    marlin_scales = _permute_fp4_scales_for_device(
         s=scales.T.to(weight.dtype),
         size_k=size_k,
         size_n=size_n,

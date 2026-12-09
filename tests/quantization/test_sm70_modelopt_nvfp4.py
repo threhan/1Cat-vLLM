@@ -122,18 +122,18 @@ def test_w4a16_keeps_modelopt_global_scale_without_reciprocation_or_heuristic():
     layer = _w4a16_layer(global_scale=100.0, block_scale=0.5)
     fake_kernel = MagicMock()
 
-    with patch(
-        "vllm.model_executor.layers.quantization.modelopt.MarlinNvFp4LinearKernel",
-        return_value=fake_kernel,
-    ):
-        method = ModelOptNvFp4W4A16LinearMethod(
-            ModelOptNvFp4Config(
-                quant_method="W4A16_NVFP4",
-                is_checkpoint_nvfp4_serialized=True,
-            )
+    method = ModelOptNvFp4W4A16LinearMethod(
+        ModelOptNvFp4Config(
+            quant_method="W4A16_NVFP4",
+            is_checkpoint_nvfp4_serialized=True,
         )
+    )
 
     with (
+        patch(
+            "vllm.model_executor.layers.quantization.modelopt.MarlinNvFp4LinearKernel",
+            return_value=fake_kernel,
+        ),
         # Neither exact SM70 nor Turing (which has its own QPN route).
         patch.object(sm70_tm, "is_exact_sm70_cuda", return_value=False),
         patch.object(sm70_tm, "is_turing_cuda_platform", return_value=False),
@@ -154,11 +154,10 @@ def test_w4a16_keeps_modelopt_global_scale_without_reciprocation_or_heuristic():
 
 def test_w4a16_turbomind_prepare_only_on_exact_sm70():
     layer = _w4a16_layer(global_scale=0.25, block_scale=1.0)
-    fake_kernel = MagicMock()
 
     with patch(
         "vllm.model_executor.layers.quantization.modelopt.MarlinNvFp4LinearKernel",
-        return_value=fake_kernel,
+        side_effect=AssertionError("Volta must not construct the Marlin fallback"),
     ):
         method = ModelOptNvFp4W4A16LinearMethod(
             ModelOptNvFp4Config(
@@ -179,7 +178,7 @@ def test_w4a16_turbomind_prepare_only_on_exact_sm70():
     assert sm70_tm.has_prepared_linear(layer)
     assert layer.weight.numel() == 0
     assert layer.weight_scale.numel() == 0
-    fake_kernel.process_weights_after_loading.assert_not_called()
+    assert method.kernel is None
 
 
 def test_w4a4_turbomind_prepare_skipped_off_sm70():
