@@ -6,6 +6,7 @@ import contextlib
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 with contextlib.suppress(Exception):
@@ -530,6 +531,10 @@ def qsa_pre_indexer(
         and k_work_metadata.is_contiguous()
         and cos_sin_cache.dtype in (torch.float16, torch.float32)
         and hasattr(torch.ops._C, "qsa_pre_indexer_sm70_out")
+        # Registration is process-wide, but this native kernel is SM70-only.
+        # Resolve the tensor's device in heterogeneous TP/PP workers.
+        and q.is_cuda
+        and current_platform.is_device_capability(70, device_id=q.device.index)
     ):
         torch.ops._C.qsa_pre_indexer_sm70_out(
             q,

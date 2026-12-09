@@ -64,6 +64,8 @@ def _make_block_table(block_counts):
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("execution", ["eager", "graph"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens",
     [
@@ -94,6 +96,8 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     seq_lens,
     query_lens,
     history_lens,
+    dtype,
+    execution,
 ) -> None:
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
@@ -111,7 +115,7 @@ def test_qsa_fused_pre_indexer_matches_unfused(
             head_size=256,
             max_position=32768,
             rope_parameters=rope_params,
-            dtype=torch.bfloat16,
+            dtype=dtype,
         )
 
     token_to_req = torch.cat(
@@ -199,7 +203,7 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     fused_raw_storage = torch.zeros(
         num_raw_blocks,
         raw_page_elements + 16,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device=device,
     )
     fused_raw = torch.as_strided(
@@ -212,7 +216,7 @@ def test_qsa_fused_pre_indexer_matches_unfused(
         for position in range(history_end - history_len, history_end):
             block = int(raw_block_table[request, 0])
             row = fused_raw[block, position % state_size, 0]
-            row[:D] = torch.randn(D, dtype=torch.bfloat16, device=device)
+            row[:D] = torch.randn(D, dtype=dtype, device=device)
             if cache_rope_positions:
                 row[ROPE_POS_OFFSET:].view(torch.int64).copy_(
                     torch.tensor(
@@ -226,7 +230,7 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     fused_compressed_storage = torch.zeros(
         num_compressed_blocks,
         compressed_page_elements + 16,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device=device,
     )
     fused_compressed = torch.as_strided(
@@ -236,34 +240,54 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     )
     unfused_compressed = fused_compressed.clone()
 
-    projected_qk = torch.randn(
-        num_tokens, (HQ + 1) * D, dtype=torch.bfloat16, device=device
-    )
-    q_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
-    k_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
+    projected_qk = torch.randn(num_tokens, (HQ + 1) * D, dtype=dtype, device=device)
+    q_weight = torch.randn(D, dtype=dtype, device=device) * 0.2
+    k_weight = torch.randn(D, dtype=dtype, device=device) * 0.2
 
-    fused_query = torch.empty(num_tokens, HQ, D, dtype=torch.bfloat16, device=device)
-    qsa_pre_indexer(
-        projected_qk[:, : HQ * D],
-        projected_qk[:, HQ * D :],
-        positions,
-        rope.cos_sin_cache,
-        q_weight,
-        k_weight,
-        EPS,
-        fused_query,
-        fused_raw,
-        raw_slots,
-        raw_block_table,
-        query_start_loc,
-        logical_positions,
-        fused_compressed,
-        compressed_slots,
-        k_work_metadata,
-        compress_ratio=CR,
-        mrope_section=MROPE_SECTION if mrope else None,
-        rope_pos_offset=ROPE_POS_OFFSET if cache_rope_positions else None,
-    )
+    fused_query = torch.empty(num_tokens, HQ, D, dtype=dtype, device=device)
+
+    def run():
+        qsa_pre_indexer(
+            projected_qk[:, : HQ * D],
+            projected_qk[:, HQ * D :],
+            positions,
+            rope.cos_sin_cache,
+            q_weight,
+            k_weight,
+            EPS,
+            fused_query,
+            fused_raw,
+            raw_slots,
+            raw_block_table,
+            query_start_loc,
+            logical_positions,
+            fused_compressed,
+            compressed_slots,
+            k_work_metadata,
+            compress_ratio=CR,
+            mrope_section=MROPE_SECTION if mrope else None,
+            rope_pos_offset=ROPE_POS_OFFSET if cache_rope_positions else None,
+        )
+
+    if execution == "graph":
+        # Compile before capture, then restore the history: the pre-indexer
+        # mutates both caches, and replay must consume the same request state.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.current_stream().wait_stream(stream)
+        fused_raw.copy_(unfused_raw)
+        fused_compressed.copy_(unfused_compressed)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        for _ in range(2):
+            fused_raw.copy_(unfused_raw)
+            fused_compressed.copy_(unfused_compressed)
+            graph.replay()
+    else:
+        run()
 
     unfused_query = projected_qk[:, : HQ * D].reshape(num_tokens, HQ, D)
     unfused_query = _gemma_rmsnorm(
