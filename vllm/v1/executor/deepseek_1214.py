@@ -29,6 +29,19 @@ from vllm.v1.sample.sampler import Sampler
 logger = logging.getLogger(__name__)
 
 
+def _warm_lengths(raw, limit):
+    sizes = tuple(int(s) for s in raw.split(","))
+    if (
+        len(sizes) > 3
+        or len(sizes) != len(set(sizes))
+        or any(not 9 <= n <= min(limit, 48) for n in sizes)
+    ):
+        raise ValueError(
+            "Expected up to three distinct PP8 prompt lengths from 9 to 48"
+        )
+    return sizes
+
+
 @dataclass
 class Request:
     slot: int
@@ -182,6 +195,8 @@ class Deepseek1214Executor(Executor):
         self.groups = os.environ.get("ONECAT_1214_GROUPS", "0") == "1"
         self.pick = os.environ.get("ONECAT_1214_PICK", "0") == "1"
         self.multi_draft = os.environ.get("ONECAT_1214_MULTI_DSPARK", "0") == "1"
+        self.selective = os.environ.get("ONECAT_1214_SELECTIVE", "0") == "1"
+        self.join_decode = os.environ.get("ONECAT_1214_JOIN_DECODE", "0") == "1"
         self.short = os.environ.get("ONECAT_1214_SHORT", "0") == "1"
         self.trace = os.environ.get("ONECAT_1214_TRACE", "0") == "1"
         self.chunk = int(os.environ.get("ONECAT_1214_CHUNK", "128"))
@@ -203,6 +218,25 @@ class Deepseek1214Executor(Executor):
             draft=self.draft,
             fused=os.environ.get("ONECAT_1214_FUSED", "0") == "1",
         )
+
+        warm = os.environ.get("ONECAT_1214_WARM_PROMPTS", "")
+        if warm:
+            sizes = _warm_lengths(warm, self.limit)
+            if not int(os.environ.get("ONECAT_1214_PREFILL", "0")) & 2048:
+                raise ValueError("PP8 short warmup requires short graphs")
+            # Before admission all physical rows are idle. The first real
+            # request starts at position zero and cannot lease these tokens.
+            t = time.monotonic()
+            for n in sizes:
+                result = self.runner.call(
+                    windows=token_windows([1024] * n, 0, n),
+                    slots=np.zeros(n, dtype=np.int64),
+                    pos=np.arange(n, dtype=np.int64),
+                    pick=np.ones(1, np.int32),
+                )
+                if result["ids"].shape != (1,) or int(result["ids"][0]) < 0:
+                    raise RuntimeError("PP8 short warmup failed")
+            logger.info("PP8_WARM prompts=%s seconds=%.3f", sizes, time.monotonic() - t)
 
     def get_kv_cache_specs(self):
         # Each logical page models the largest 640-half compact bank on
@@ -327,7 +361,7 @@ class Deepseek1214Executor(Executor):
             if proposals:
                 # Only the anchor and its three predecessors feed the engrams.
                 start = max(0, left - 3)
-                draft = proposals[name] if grouped else proposals
+                draft = proposals.get(name, []) if grouped else proposals
                 if n != 1 + len(draft):
                     raise ValueError("Inconsistent PP8 verification count")
                 token_ids = token_ids[start:] + draft
@@ -342,7 +376,18 @@ class Deepseek1214Executor(Executor):
         context = np.concatenate(windows)
         data = dict(windows=context, slots=np.array(slots), pos=np.array(positions))
         if grouped:
-            data["verify_parts"] = np.array([n for _, _, n in items], dtype=np.int64)
+            widths = [n for _, _, n in items]
+            tail = widths.count(1)
+            if tail:
+                if (
+                    not getattr(self, "join_decode", False)
+                    or tail == len(widths)
+                    or widths[-tail:] != [1] * tail
+                ):
+                    raise ValueError("Invalid decoder suffix")
+                data["decode_tail"] = np.array([tail], dtype=np.int64)
+                widths = widths[:-tail]
+            data["verify_parts"] = np.array(widths, dtype=np.int64)
         elif proposals:
             data["verify"] = np.ones(1, np.int32)
         if spans:
@@ -478,6 +523,23 @@ class Deepseek1214Executor(Executor):
             # single proposal list to more than one request.
             selected = [b[0] for b in batches if b[0][0] in verify]
             batches = [selected] + [b for b in batches if b[0][0] not in verify]
+        # Preserve the shape of the ordinary decode group, even at width one.
+        # Only a pure verify + decode step is eligible. Projection order and
+        # per-request output lengths remain those of the original two calls.
+        if (
+            getattr(self, "join_decode", False)
+            and getattr(self, "multi_draft", False)
+            and allow_pick
+            and verify
+            and decode
+            and len(batches) == 2
+            and len(names) == len(verify) + len(decode) <= 8
+            and len(batches[0]) == len(verify)
+            and batches[-1] is decode
+            and all(len(v) in (2, 5) for v in verify.values())
+            and all(not self.requests[k].images for k in names)
+        ):
+            batches = [batches[0] + decode]
         if self.trace and (verify or len(names) > 1):
             logger.info(
                 "PP8_BATCH active=%d verify=%d rpc=%d slots=%s lengths=%s",
@@ -598,6 +660,40 @@ class Deepseek1214Executor(Executor):
         out = self.sampler(logits[None].to(self.dev), meta)
         return int(out.sampled_token_ids[0, 0]), out.logprobs_tensors
 
+    def _multi_targets(self, names, targets):
+        """Return ordered proposal slots and the subset reserved for probing."""
+        selective = getattr(self, "selective", False)
+        if not selective and len(targets) != len(names):
+            return [], set()
+        probes = set()
+        selected = []
+        for key in targets:
+            r = self.requests[key]
+            # An empty tuple proves the three shadow tokens already matched.
+            # None still requires a probe, unless a prior mismatch blocked it.
+            if r.multi_blocked or r.multi_probe:
+                if not selective:
+                    return [], set()
+                continue
+            if r.multi_probe is None:
+                remaining = r.params.max_tokens
+                if remaining is not None:
+                    remaining -= len(r.tokens) - r.prompt
+                if (
+                    r.width != 5
+                    or (remaining is not None and remaining < 24)
+                    or self.limit - len(r.tokens) < 24
+                ):
+                    if not selective:
+                        return [], set()
+                    continue
+                probes.add(key)
+            selected.append(key)
+        if probes and not selective:
+            # The original policy probes newcomers before resuming the group.
+            selected = [k for k in selected if k in probes]
+        return selected, probes
+
     def _sample(self, grammar):
         names, logits, verify = self.pending
         self.pending = None
@@ -682,30 +778,18 @@ class Deepseek1214Executor(Executor):
                 ):
                     targets.append(key)
             cumulative.append(cumulative[-1] + len(sampled[-1]))
-        # Measure predictability on the original decoder before changing
-        # shapes. A miss keeps this cohort on ordinary batched decoding.
-        probe = False
+        probes = set()
         if multi:
-            group = [self.requests[k] for k in names]
-            if len(targets) != len(names) or any(
-                r.multi_blocked or r.multi_probe for r in group
-            ):
-                targets.clear()
-            elif any(r.multi_probe is None for r in group):
-                probe = True
-                targets = [k for k in targets if self.requests[k].multi_probe is None]
-                if any(
-                    self.requests[k].width != 5
-                    or (
-                        self.requests[k].params.max_tokens is not None
-                        and self.requests[k].params.max_tokens
-                        - (len(self.requests[k].tokens) - self.requests[k].prompt)
-                        < 24
-                    )
-                    or self.limit - len(self.requests[k].tokens) < 24
-                    for k in targets
-                ):
-                    targets.clear()
+            targets, probes = self._multi_targets(names, targets)
+            if self.trace:
+                logger.info(
+                    "PP8_SELECT active=%d shadow=%d dispatch=%d blocked=%d",
+                    len(names),
+                    len(probes),
+                    len(targets) - len(probes),
+                    sum(self.requests[k].multi_blocked for k in names),
+                )
+        ready = []
         if targets:
             rows = [
                 [
@@ -729,18 +813,18 @@ class Deepseek1214Executor(Executor):
                 or draft["drafts"].dtype != torch.int64
             ):
                 raise ValueError("Invalid PP8 draft rows")
-            if probe:
-                for key, row in zip(targets, draft["drafts"].tolist(), strict=True):
+            # One proposal RPC can contain both shadow and verified slots.
+            # Filter keys and rows together so a shadow cannot shift another
+            # request's draft, even when the scheduler reorders the slots.
+            for key, row in zip(targets, draft["drafts"].tolist(), strict=True):
+                if key in probes:
                     self.requests[key].multi_probe = tuple(row[:3])
-                # Never enqueue these trial guesses in the V1 scheduler.
-                targets = []
-        if targets:
+                else:
+                    ready.append((key, row[: self.requests[key].width]))
+        if ready:
             self.draft_ids = DraftTokenIds(
-                req_ids=targets,
-                draft_token_ids=[
-                    proposal[: self.requests[key].width]
-                    for key, proposal in zip(targets, draft["drafts"].tolist())
-                ],
+                req_ids=[key for key, _ in ready],
+                draft_token_ids=[row for _, row in ready],
             )
         else:
             self.draft_ids = None

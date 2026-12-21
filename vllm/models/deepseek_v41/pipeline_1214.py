@@ -39,6 +39,7 @@ ATTENTION_TILE = 8
 EXPERT_DOWN = 64
 EXPERT_DOWN_XXS = 128
 WIDE_INDEX = 1024
+SHORT_GRAPHS = 2048
 WINDOW = 128
 CHUNK = 256
 OVERLAP = 4096
@@ -120,6 +121,10 @@ def _assemble_keys(window, valid, bank, slots, selection, cache):
     if cache is not None:
         cache[:] = bank, selection, keys, mask
     return keys, mask
+
+
+def _short_prompt(n, stop):
+    return 9 <= n <= 48 and n == stop
 
 
 def _stream_ranges(jobs, split):
@@ -232,6 +237,7 @@ class Stage:
     def __init__(self, placement, start, end, d, slots, context):
         self.start, self.end = start, end
         self.graphs = {}
+        self.prompt_graphs = {}
         self.prefill = 0
         self.attention_tile = None
         self.down_tile = None
@@ -409,18 +415,24 @@ class Stage:
 
     def decode(self, state, stop, multi):
         """Key graphs by shape, never by actual position or slot identity."""
-        if (
-            "image" in state
-            or (not multi and len(state["pos"]) not in (1, 3, 6))
-            or len(state["pos"]) not in (1, 2, 3, 4, 6, 8)
+        n = len(state["pos"])
+        short = (
+            bool(self.prefill & SHORT_GRAPHS) and not multi and _short_prompt(n, stop)
+        )
+        if "image" in state or (
+            not short
+            and ((not multi and n not in (1, 3, 6)) or n not in (1, 2, 3, 4, 6, 8))
         ):
             return self.run(state, stop, multi)
         state = transfer(state, self.d)
         width = graph_width(stop, self.context, getattr(self, "fine", False))
-        key = (len(state["pos"]), width, multi)
-        if key not in self.graphs:
-            if len(self.graphs) >= 6:
-                self.graphs.pop(next(iter(self.graphs)))
+        key = (n, width, multi)
+        graphs = self.prompt_graphs if short else self.graphs
+        if key not in graphs:
+            if short and len(graphs) >= 3:
+                return self.run(state, stop, multi)
+            if len(graphs) >= 6:
+                graphs.pop(next(iter(graphs)))
             capture = self.capture_stream
             current = torch.cuda.current_stream(self.d)
             capture.wait_stream(current)
@@ -434,11 +446,16 @@ class Stage:
                 ):
                     outputs = self.run(inputs, width, multi)
             current.wait_stream(capture)
-            self.graphs[key] = (graph, inputs, outputs)
-        graph, inputs, outputs = self.graphs[key]
+            graphs[key] = (graph, inputs, outputs)
+        graph, inputs, outputs = graphs[key]
         for k, t in inputs.items():
             t.copy_(state[k])
+        trace = getattr(self, "verify_trace", None)
+        if trace:
+            pair = trace.start()
         graph.replay()
+        if trace:
+            trace.end(self.trace_phase + "_graph_" + str(self.start), pair)
         return outputs
 
     def run(self, state, stop, multi):
@@ -525,6 +542,7 @@ class Pipeline:
             | EXPERT_DOWN
             | EXPERT_DOWN_XXS
             | WIDE_INDEX
+            | SHORT_GRAPHS
         ):
             raise ValueError("Unsupported PP8 prefill mode")
         self.prefill = prefill
@@ -837,6 +855,27 @@ class Pipeline:
                 )
             offset = limit
         jobs.sort(key=lambda j: (j[0], j[1]))
+        if (
+            getattr(self, "graphs", False)
+            and self.prefill & SHORT_GRAPHS
+            and 2 <= len(jobs) == len(counts)
+            and all(
+                _short_prompt(len(b["pos"]), int(b["pos"][-1]) + 1)
+                for _, _, _, b in jobs
+            )
+        ):
+            # Each job owns a different physical slot. Run CUDA graphs on
+            # one submitter thread. No changes to row count or projection.
+            prior = self.depth.copy()
+            try:
+                jobs = [(self.validate(b)[0], b) for _, _, _, b in jobs]
+            except Exception:
+                self.depth[:] = prior
+                raise
+            self._verify_failed = True
+            result = self._run_verifiers(jobs, all_rows=False)
+            self._verify_failed = False
+            return result
         results = [None] * len(counts)
         pending = deque()
 
@@ -896,13 +935,16 @@ class Pipeline:
         key = "ids" if self.pick else "logits"
         return {key: torch.cat([r[key] for r in results])}
 
-    def _verification_blocks(self, req, counts):
+    def _verification_blocks(self, req, counts, tail=0):
         if not isinstance(counts, list) or any(type(c) is not int for c in counts):
             raise ValueError("Invalid PP8 verify lengths")
-        n = sum(counts)
+        n = sum(counts) + tail
         if (
             self.engine.adapter is None
-            or not 2 <= len(counts) <= min(8, self.slots)
+            or type(tail) is not int
+            or tail < 0
+            or not (1 if tail else 2) <= len(counts)
+            or len(counts) + tail > min(8, self.slots)
             or any(c not in (3, 6) for c in counts)
             or set(req) != {"slots", "pos", "windows"}
             or req["pos"].shape != (n,)
@@ -927,6 +969,13 @@ class Pipeline:
                 seen.add(slot)
                 jobs.append((stop, block))
                 offset += count
+            if tail:
+                block = {k: t[offset:] for k, t in req.items()}
+                stop, multi = self.validate(block)
+                tail_slots = set(block["slots"].tolist())
+                if len(tail_slots) != tail or seen & tail_slots:
+                    raise ValueError("Expected disjoint PP8 decoder slots")
+                jobs.append((stop, block))
         except Exception:
             self.depth[:] = prior
             raise
@@ -934,7 +983,17 @@ class Pipeline:
 
     @torch.inference_mode()
     def _verify_slots(self, req, counts):
-        jobs = self._verification_blocks(req, counts)
+        regular = req.pop("decode_tail", None)
+        if regular is not None and (
+            not self.pick
+            or regular.dtype != torch.int64
+            or regular.shape != (1,)
+            or not 1 <= int(regular[0]) <= 7
+        ):
+            raise ValueError("Invalid PP8 decode tail")
+        jobs = self._verification_blocks(
+            req, counts, 0 if regular is None else int(regular[0])
+        )
         # Once execution starts a partially written ring cannot be undone by
         # restoring the depth metadata. Only a reload creates a usable pipeline.
         self._verify_failed = True
@@ -942,7 +1001,7 @@ class Pipeline:
         self._verify_failed = False
         return result
 
-    def _run_verifiers(self, jobs):
+    def _run_verifiers(self, jobs, all_rows=True):
         from concurrent.futures import ThreadPoolExecutor
 
         # Keep all CUDA graph launches on one thread. Each peer reply is
@@ -951,13 +1010,34 @@ class Pipeline:
         with ThreadPoolExecutor(max_workers=1) as tx:
             frames = [tx.submit(self._remote, b, prepare=True) for stop, b in jobs]
             for (stop, block), future in zip(jobs, frames, strict=True):
+                # _send removes windows but never changes slot metadata.
+                multi = len(block["slots"]) > 1 and int(block["slots"][0]) != int(
+                    block["slots"][-1]
+                )
+                trace = self.trace
+                if trace:
+                    phase = "verify" if all_rows else "short"
+                    started = time.perf_counter()
                 state = future.result()
+                if trace:
+                    trace.add(phase + "_wait", started)
                 for stage in self.stages:
                     with torch.cuda.device(stage.d):
+                        if trace:
+                            pair = trace.start()
+                            stage.verify_trace = trace
+                            stage.trace_phase = phase
                         state = (stage.decode if self.graphs else stage.run)(
-                            state, stop, False
+                            state, stop, multi
                         )
-                outputs.append(self._project(state, False, True))
+                        if trace:
+                            stage.verify_trace = None
+                            trace.end(phase + "_stage_" + str(stage.start), pair)
+                if trace:
+                    started = time.perf_counter()
+                outputs.append(self._project(state, multi, all_rows))
+                if trace:
+                    trace.add(phase + "_project", started)
         key = "ids" if self.pick else "logits"
         return {key: torch.cat([item[key] for item in outputs])}
 
