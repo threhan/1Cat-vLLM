@@ -33,12 +33,29 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
         thinking = bool(chat_kwargs.get("thinking", False))
         enable_thinking = bool(chat_kwargs.get("enable_thinking", False))
         thinking = thinking or enable_thinking
+        # The V4.1 tokenizer closes the reasoning region for effort=none,
+        # even when the server default enables thinking.
+        if chat_kwargs.get("reasoning_effort") == "none":
+            thinking = False
 
         self._parser: ReasoningParser
         if thinking:
             self._parser = DeepSeekR1ReasoningParser(tokenizer, *args, **kwargs)
         else:
             self._parser = IdentityReasoningParser(tokenizer, *args, **kwargs)
+
+    @property
+    def start_token_id(self) -> int | None:
+        return getattr(self._parser, "start_token_id", None)
+
+    @property
+    def end_token_id(self) -> int | None:
+        return getattr(self._parser, "end_token_id", None)
+
+    def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+        # Prompt-opened reasoning is counted by the R1 delegate. A truncated
+        # span without an end marker is handled by the serving layer.
+        return self._parser.count_reasoning_tokens(token_ids)
 
     @property
     def reasoning_start_str(self) -> str | None:

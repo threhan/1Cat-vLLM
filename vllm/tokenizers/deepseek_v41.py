@@ -10,7 +10,7 @@ from transformers import PreTrainedTokenizerFast
 
 from vllm.third_party.deepseek_v41.encoding import encode_messages
 
-from .hf import HfTokenizer, get_cached_tokenizer
+from .hf import HfTokenizer, get_cached_tokenizer, maybe_make_thread_pool
 from .protocol import TokenizerLike
 
 _IMAGE = "<｜deepseek_image｜>"
@@ -341,4 +341,8 @@ class DeepseekV41Tokenizer(TokenizerLike):
     @classmethod
     def from_pretrained(cls, *args, **kwargs) -> HfTokenizer:
         tokenizer = PreTrainedTokenizerFast.from_pretrained(*args, **kwargs)
-        return get_cached_tokenizer(get_deepseek_v41_tokenizer(tokenizer))
+        wrapped = get_cached_tokenizer(get_deepseek_v41_tokenizer(tokenizer))
+        # Fast tokenizer truncation is mutable even during encode. Both the
+        # vision processor and the async text encoder may borrow it concurrently.
+        maybe_make_thread_pool(wrapped)
+        return wrapped
